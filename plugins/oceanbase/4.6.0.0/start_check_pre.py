@@ -258,7 +258,7 @@ def start_check_pre(plugin_context, init_check_status=False, strict_check=False,
     # Gate: component is oceanbase.ai AND enable_logservice is true. Any
     # other combination goes through the original start_check_pre path
     # without modification.
-    if cluster_config.name == const.COMP_OB_AI and cluster_config.get_global_conf().get('enable_logservice'):
+    if cluster_config.name in const.COMPS_OB_AI and cluster_config.get_global_conf().get('enable_logservice'):
         if not _validate_ai_logservice_config(cluster_config, stdio):
             return plugin_context.return_false()
 

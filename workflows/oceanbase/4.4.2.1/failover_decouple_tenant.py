@@ -23,7 +23,11 @@ def failover_decouple_tenant(plugin_context, workflow, *args, **kwargs):
     if not getattr(options, 'skip_cluster_status_check', False):
         workflow.add(const.STAGE_FIRST, 'status')
         workflow.add_with_component(const.STAGE_FIRST, 'general', 'status_check')
-    workflow.add_with_kwargs(const.STAGE_SECOND, {'option_mode': 'failover_decouple_tenant'}, 'get_relation_tenants', 'get_deployment_connections')
+    connection_options = {'option_mode': 'failover_decouple_tenant'}
+    if (plugin_context.cluster_config.name == const.COMP_OB_CE and
+            len(plugin_context.cmds) > 2 and plugin_context.cmds[2] == 'failover'):
+        connection_options['defer_primary_sql_health'] = True
+    workflow.add_with_kwargs(const.STAGE_SECOND, connection_options, 'get_relation_tenants', 'get_deployment_connections')
     workflow.add(const.STAGE_SECOND, 'failover_decouple_tenant_pre', 'failover_decouple_strong_sync_tenant', 'failover_decouple_tenant')
     workflow.add_with_kwargs(const.STAGE_SECOND, {'delete_password': False}, 'delete_standby_info')
     plugin_context.return_true()

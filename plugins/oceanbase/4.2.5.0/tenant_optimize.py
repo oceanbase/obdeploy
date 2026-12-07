@@ -106,6 +106,10 @@ def tenant_optimize(plugin_context, tenant_cursor=None, scenario=None, tenant_na
                                         cursor.execute(sql)
                             if 'parameters' in _:
                                 for tenant_default_parameter in _['parameters']['tenant']:
+                                    if (mode == 'oracle' and tenant_default_parameter['name'] == 'default_table_organization'
+                                            and str(tenant_default_parameter['value']).strip("'\"").upper() == 'HEAP'):
+                                        stdio.warn('Oracle mode uses INDEX table organization; the template HEAP setting is not applied.')
+                                        continue
                                     separator = '"' if mode == 'oracle' and tenant_default_parameter['name'].startswith('_') else ''
                                     sql = f"ALTER SYSTEM SET {separator}{tenant_default_parameter['name']}{separator} = '{tenant_default_parameter['value']}';"
                                     for cursor in tenant_cursor:

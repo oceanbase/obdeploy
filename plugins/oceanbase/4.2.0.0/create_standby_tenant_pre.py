@@ -14,12 +14,48 @@
 # limitations under the License.
 import time
 from collections import defaultdict
+from contextlib import suppress
 
-from tool import ConfigUtil
+from tool import ConfigUtil, Cursor
 from _stdio import FormatText
 from _deploy import ObserverIdentity, ObserverIdentityError
 
 tenant_cursor_cache = defaultdict(dict)
+
+
+def replicated_standbyro_ready(cursor, tenant, mode, password, endpoints, stdio, retry):
+    # The account and its grants can arrive after all log streams report NORMAL.
+    # Use fresh sessions so each successful probe verifies the supplied credential.
+    schema = 'oceanbase' if mode == 'mysql' else 'SYS'
+    query = 'SELECT COUNT(*) FROM %s.GV$OB_LOG_STAT WHERE 1=0' % schema
+    deadline = time.monotonic() + 60
+    for delay in ((0, 15, 30) if mode == 'mysql' and retry else (0,)):
+        if delay:
+            time.sleep(min(delay, max(0, deadline - time.monotonic())))
+        for endpoint in endpoints.split(';'):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            host, port = endpoint.rsplit(':', 1)
+            probe = None
+            try:
+                connection = dict(tenant=tenant, user='standbyro', password=password,
+                                  ip=host.strip('[]'), port=int(port), mode=mode)
+                if mode == 'mysql':
+                    limit = min(3, remaining / 4)
+                    probe = Cursor(stdio=stdio, connect_timeout=limit, read_timeout=limit,
+                                   write_timeout=limit, **connection)
+                else:
+                    probe = cursor.new_cursor(print_exception=False, **connection)
+                if probe and probe.fetchone(query, exc_level='verbose'):
+                    return True
+            except Exception:
+                pass  # Connection errors can include credentials.
+            finally:
+                if probe is not None:
+                    with suppress(Exception):
+                        probe.close()
+    return False
 
 
 def exec_sql_in_tenant(sql, cursor, tenant, mode, user='', password='', args=None,
@@ -114,16 +150,6 @@ def create_standby_tenant_pre(plugin_context, cursors={}, cluster_configs={}, *a
                 error('Invalid standbyro password. The password can not contain %s' % invalid_char)
                 return
 
-    standbyro_password_inner = None
-    if standbyro_password_input is None:
-        standbyro_password_inner = primary_cluster_config.get_component_attr('standbyro_password')
-        if standbyro_password_inner and standbyro_password_inner.get(primary_tenant, ''):
-            standbyro_password = standbyro_password_inner.get(primary_tenant, '')
-        else:
-            standbyro_password = ConfigUtil.get_random_pwd_by_total_length()
-    else:
-        standbyro_password = standbyro_password_input
-
     # check primary tenant is exist
     sql = 'select tenant_id,compatibility_mode,primary_zone from oceanbase.__all_tenant where tenant_name=%s'
     primary_tenant_info = primary_cursor.fetchone(sql, (primary_tenant, ))
@@ -132,7 +158,7 @@ def create_standby_tenant_pre(plugin_context, cursors={}, cluster_configs={}, *a
         return
 
     # check compatibility mode
-    sql = 'SELECT compatibility_mode FROM oceanbase.DBA_OB_TENANTS where tenant_name=%s'
+    sql = 'SELECT compatibility_mode, TENANT_ROLE AS tenant_role FROM oceanbase.DBA_OB_TENANTS where tenant_name=%s'
     res_compatibility = primary_cursor.fetchone(sql, (primary_tenant, ))
     if not res_compatibility:
         error('Query {}:{} compatibility_mode fail.'.format(primary_deploy_name, primary_tenant))
@@ -142,6 +168,11 @@ def create_standby_tenant_pre(plugin_context, cursors={}, cluster_configs={}, *a
         return
     mode = res_compatibility['compatibility_mode'].lower()
     setattr(options, 'mode', mode)
+    role = res_compatibility.get('tenant_role')
+    if role not in ('PRIMARY', 'STANDBY'):
+        error('Cannot prepare standbyro for upstream tenant {}:{} with role {}.'.format(
+            primary_deploy_name, primary_tenant, role))
+        return
 
     # check primary tenant have full log stream
     sql = '(select LS_ID from oceanbase.DBA_OB_LS_HISTORY) minus (select LS_ID from oceanbase.DBA_OB_LS)'
@@ -202,9 +233,20 @@ def create_standby_tenant_pre(plugin_context, cursors={}, cluster_configs={}, *a
     plugin_context.set_variable(
         'restore_source_endpoints', restore_source_endpoints)
 
-    # create standbyro in primary tenant
-    # try to connect to tenant with standbyro if the user has entered a password or there is a password in the inner_config
-    if (standbyro_password_input is None and not standbyro_password_inner) or not exec_sql_in_tenant(
+    saved_passwords = primary_cluster_config.get_component_attr('standbyro_password') or {}
+    standbyro_password = standbyro_password_input or saved_passwords.get(primary_tenant)
+    show_db_sql = 'show databases like "oceanbase"' if mode == 'mysql' else "SELECT username FROM all_users WHERE username = 'SYS'"
+    if role == 'STANDBY':
+        if not standbyro_password:
+            error('Supply the existing standbyro password with --standbyro-password for the upstream standby tenant.')
+            return
+        if not replicated_standbyro_ready(primary_cursor, primary_tenant, mode, standbyro_password,
+                                          restore_source_endpoints, stdio,
+                                          retry=standbyro_password == saved_passwords.get(primary_tenant)):
+            error('standbyro is not ready on upstream standby tenant {}:{}. Check replication, '
+                  'the standbyro password and grants on the primary, then retry.'.format(primary_deploy_name, primary_tenant))
+            return
+    elif not standbyro_password or not exec_sql_in_tenant(
             'select 1' if mode == 'mysql' else 'select 1 from DUAL',
             primary_cursor, primary_tenant, mode, user='standbyro',
             password=standbyro_password, print_exception=False, retries=2,
@@ -224,6 +266,8 @@ def create_standby_tenant_pre(plugin_context, cursors={}, cluster_configs={}, *a
                 error("Authentication failed because the standbyro user already exists but the password is incorrect. Please re-create the tenant with ' --standbyro-password=xxxxxx'")
                 return
             # create standbyro
+            if not standbyro_password:
+                standbyro_password = ConfigUtil.get_random_pwd_by_total_length()
             sql = f"""CREATE USER standbyro IDENTIFIED BY "{standbyro_password}" """
             if not exec_sql_in_tenant(
                     sql, primary_cursor, primary_tenant, mode,
@@ -253,9 +297,8 @@ def create_standby_tenant_pre(plugin_context, cursors={}, cluster_configs={}, *a
             return
 
     # GRANT oceanbase to standbyro
-    show_db_sql = 'show databases like "oceanbase"' if mode == 'mysql' else "SELECT username FROM all_users WHERE username = 'SYS'"
     grant_sql = "GRANT SELECT ON %s.* TO standbyro;" % ("oceanbase" if mode == "mysql" else "SYS")
-    if not exec_sql_in_tenant(
+    if role == 'PRIMARY' and not exec_sql_in_tenant(
             show_db_sql, primary_cursor, primary_tenant, mode, user='standbyro',
             password=standbyro_password, print_exception=False, retries=1,
             exec_type='fetchone', cluster_config=primary_cluster_config) and \

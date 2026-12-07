@@ -25,13 +25,14 @@ def _build_logservice_access_point(cluster_config, stdio):
     """For oceanbase.ai + oblogservice deployments, derive
     LOGSERVICE_ACCESS_POINT from the depended oblogservice component.
 
-    Returns the access point string, or None if oblogservice is not a
-    dependency (caller decides whether that is an error).
+    Returns the access point string for the configured dependency.
     Returns False on validation failure.
     """
-    if const.COMP_OBLOGSERVICE not in cluster_config.depends:
-        return None
-    ls_conf = cluster_config.get_depend_config(const.COMP_OBLOGSERVICE)
+    logservices = [name for name in const.COMPS_OBLOGSERVICE if name in cluster_config.depends]
+    if len(logservices) != 1:
+        stdio.error('lakehouse bootstrap requires exactly one logservice dependency')
+        return False
+    ls_conf = cluster_config.get_depend_config(logservices[0])
     if not ls_conf:
         stdio.error('oceanbase.ai bootstrap: failed to load oblogservice config')
         return False
@@ -58,9 +59,10 @@ def _quote_bootstrap_value(name, value, stdio):
 
 def bootstrap(plugin_context, *args, **kwargs):
     need_bootstrap = plugin_context.get_variable('need_bootstrap')
-    if not need_bootstrap:
-        return plugin_context.return_true()
     cluster_config = plugin_context.cluster_config
+    # Newly added observers have not joined the cluster yet.
+    if not need_bootstrap and cluster_config.added_servers:
+        return plugin_context.return_true()
     stdio = plugin_context.stdio
     cursor = plugin_context.get_return('connect').get_return('cursor')
     added_components = cluster_config.get_deploy_added_components()
@@ -74,18 +76,79 @@ def bootstrap(plugin_context, *args, **kwargs):
         InnerConfigItem('$_zone_idc'): 'idc'
     }
 
-    stdio.start_loading('oceanbase bootstrap')
+    # This budget includes SQL execution and waiting for servers to come online.
+    # Keep the historical 1000-second SQL limit as the default, but allow slow
+    # environments to choose a larger finite budget.
+    timeout = global_conf.get('bootstrap_timeout', 1000)
+    if isinstance(timeout, bool) or not isinstance(timeout, int) or timeout <= 0:
+        stdio.error('bootstrap_timeout must be a positive integer (seconds)')
+        return plugin_context.return_false()
+    clock = getattr(time, 'monotonic', time.time)
+    deadline = clock() + timeout
+
+    def execute(sql, args=None, fetch=None):
+        remaining = deadline - clock()
+        if remaining <= 0:
+            stdio.error('Cluster bootstrap timed out after %s seconds' % timeout)
+            return False
+        # The server query timeout alone does not bound a lost connection.
+        # PyMySQL reads these limits for each socket operation. Restore them so
+        # later lifecycle plugins do not inherit our shrinking deadline.
+        db = cursor.db
+        saved = {}
+        for attr in ('_read_timeout', '_write_timeout'):
+            if hasattr(db, attr):
+                previous = getattr(db, attr)
+                saved[attr] = previous
+                setattr(db, attr, min(previous, remaining) if previous else remaining)
+        try:
+            operation = getattr(cursor, fetch) if fetch else cursor.execute
+            result = operation(sql, args=args, raise_exception=False, exc_level='verbose')
+            if clock() >= deadline:
+                stdio.error('Cluster bootstrap timed out after %s seconds' % timeout)
+                return False
+            return result
+        finally:
+            for attr, previous in saved.items():
+                setattr(db, attr, previous)
+
+    def fail(stage):
+        stdio.stop_loading('fail')
+        stdio.error('Cluster bootstrap failed during %s; check the observer logs' % stage)
+        return plugin_context.return_false()
+
     def is_bootstrap():
         sql = "select column_value from oceanbase.__all_core_table where table_name = '__all_global_stat' and column_name = 'baseline_schema_version'"
-        ret = cursor.fetchone(sql, raise_exception=False, exc_level='verbose')
-        if ret is False:
+        ret = execute(sql, fetch='fetchone')
+        if not ret:
             return False
         return int(ret.get("column_value")) > 0
 
+    def init_root_password():
+        root_password = global_conf.get('root_password')
+        # connect may have fallen back to the initial empty password.  Only
+        # complete that initialization; never replace an existing password.
+        if root_password and cursor.password == '':
+            sql = 'alter user "root" IDENTIFIED BY %s'
+            if not execute(sql, [root_password]):
+                return False
+            cursor.password = root_password
+            cursor.raise_cursor.password = root_password
+        return True
+
+    if not need_bootstrap:
+        if global_conf.get('root_password') and cursor.password == '':
+            if not is_bootstrap():
+                stdio.error('Cannot initialize root password before cluster bootstrap completes')
+                return plugin_context.return_false()
+            if not init_root_password():
+                return plugin_context.return_false()
+        return plugin_context.return_true()
+
+    stdio.start_loading('oceanbase bootstrap')
     if added_components:
         stdio.verbose('bootstrap for components: %s' % added_components)
 
-    raise_cursor = cursor.raise_cursor
     if cluster_config.name in added_components:
         for server in cluster_config.servers:
             server_config = cluster_config.get_server_conf(server)
@@ -120,7 +183,7 @@ def bootstrap(plugin_context, *args, **kwargs):
         # non-logservice oceanbase.ai deploy takes the original code path
         # unchanged.
         trailing_clauses = []
-        if cluster_config.name == const.COMP_OB_AI and global_conf.get('enable_logservice'):
+        if cluster_config.name in const.COMPS_OB_AI and global_conf.get('enable_logservice'):
             shared_storage_info = (global_conf.get('shared_storage_info') or '').strip()
             if not shared_storage_info:
                 stdio.stop_loading('fail')
@@ -142,47 +205,44 @@ def bootstrap(plugin_context, *args, **kwargs):
                 return plugin_context.return_false()
             trailing_clauses.append('SHARED_STORAGE_INFO %s' % quoted_ssi)
 
-        try:
-            sql = 'set session ob_query_timeout=1000000000'
-            stdio.verbose('execute sql: %s' % sql)
-            raise_cursor.execute(sql)
-            sql = 'alter system bootstrap %s' % (','.join(bootstrap))
-            if trailing_clauses:
-                # ZONE ... clauses and LOGSERVICE_ACCESS_POINT / SHARED_STORAGE_INFO
-                # must be separated by a comma; the trailing clauses themselves
-                # are space-separated (SHARED_STORAGE_INFO follows LOGSERVICE_ACCESS_POINT
-                # without a comma).
-                sql = '%s, %s' % (sql, ' '.join(trailing_clauses))
-            stdio.start_loading('Cluster bootstrap')
-            raise_cursor.execute(sql, exc_level='verbose')
-            for zone in floor_servers:
-                for addr in floor_servers[zone]:
-                    sql = 'alter system add server "%s" zone "%s"' % (addr, zone)
-                    raise_cursor.execute(sql)
-            for zone in zones_config:
-                zone_config = zones_config[zone]
-                for key in zone_config:
-                    sql = 'alter system modify zone %s set %s = %%s' % (zone, inner_config[key])
-                    raise_cursor.execute(sql, [zone_config[key]])
+        if not execute('set session ob_query_timeout=%s' % (timeout * 1000000)):
+            return fail('setting the query timeout')
+        sql = 'alter system bootstrap %s' % (','.join(bootstrap))
+        if trailing_clauses:
+            sql = '%s, %s' % (sql, ' '.join(trailing_clauses))
+        stdio.start_loading('Cluster bootstrap')
+        # Cursor.raise_cursor still defaults execute() to raise_exception=False.
+        # Check the result explicitly before issuing any dependent statements.
+        if not execute(sql):
+            return fail('ALTER SYSTEM BOOTSTRAP')
+        for zone in floor_servers:
+            for addr in floor_servers[zone]:
+                sql = 'alter system add server "%s" zone "%s"' % (addr, zone)
+                if not execute(sql):
+                    return fail('adding a server')
+        for zone in zones_config:
+            zone_config = zones_config[zone]
+            for key in zone_config:
+                sql = 'alter system modify zone %s set %s = %%s' % (zone, inner_config[key])
+                if not execute(sql, [zone_config[key]]):
+                    return fail('configuring a zone')
 
-            if global_conf.get('root_password') is not None:
-                sql = 'alter user "root" IDENTIFIED BY %s'
-                raise_cursor.execute(sql, [global_conf.get('root_password')])
-                cursor.password = global_conf.get('root_password')
-            stdio.stop_loading('succeed')
-        except:
-            if not is_bootstrap():
-                stdio.stop_loading('fail')
-                return plugin_context.return_false()
-            stdio.stop_loading('succeed')
+    # Password initialization is independent of whether native bootstrap ran
+    # in this attempt, and its failure must not be swallowed as bootstrap success.
+    if not init_root_password():
+        return fail('initializing the root password')
 
-    # wait for server online
-    all_server_online = False
-    while not all_server_online:
-        servers = cursor.fetchall('select * from oceanbase.__all_server', raise_exception=False, exc_level='verbose')
-        if servers and all([s.get('status') for s in servers]):
-            all_server_online = True
-        else:
-            time.sleep(1)
-    stdio.stop_loading('succeed')
-    return plugin_context.return_true()
+    # Query failures are terminal; inactive servers can become ready within
+    # the same finite budget used for the preceding bootstrap statements.
+    while True:
+        servers = execute('select * from oceanbase.__all_server', fetch='fetchall')
+        if servers is False:
+            return fail('waiting for servers to come online')
+        if servers and all(str(s.get('status', '')).lower() == 'active' for s in servers):
+            stdio.stop_loading('succeed')
+            return plugin_context.return_true()
+        remaining = deadline - clock()
+        if remaining <= 0:
+            stdio.error('Cluster bootstrap timed out after %s seconds waiting for servers' % timeout)
+            return fail('waiting for servers to come online')
+        time.sleep(min(1, remaining))

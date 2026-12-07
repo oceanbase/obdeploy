@@ -89,12 +89,12 @@ if [ "$BUILD_OBSHELL" == "TRUE" ]; then
     git clone git@github.com:oceanbase/obshell-sdk-python.git
     cd $SRC_DIR/obshell-sdk-python
     python setup.py sdist bdist_wheel
-    pip install ./dist/*.whl --target=$BUILD_DIR/SOURCES/site-packages -i http://mirrors.aliyun.com/pypi/simple/  --trusted-host mirrors.aliyun.com
+    pip install ./dist/*.whl --target=$BUILD_DIR/SOURCES/site-packages -i http://mirrors.aliyun.com/pypi/simple/  --trusted-host mirrors.aliyun.com -c "$SRC_DIR/requirements3.txt" || exit 1
     cd $SRC_DIR
 fi
 
-pip install -r plugins-requirements3.txt --target=$BUILD_DIR/SOURCES/site-packages  -i http://mirrors.aliyun.com/pypi/simple/ --trusted-host mirrors.aliyun.com
-pip install -r service/service-requirements.txt --target=$BUILD_DIR/SOURCES/site-packages  -i http://mirrors.aliyun.com/pypi/simple/ --trusted-host mirrors.aliyun.com
+pip install -r plugins-requirements3.txt --target=$BUILD_DIR/SOURCES/site-packages  -i http://mirrors.aliyun.com/pypi/simple/ --trusted-host mirrors.aliyun.com -c "$SRC_DIR/requirements3.txt" || exit 1
+pip install -r service/service-requirements.txt --target=$BUILD_DIR/SOURCES/site-packages  -i http://mirrors.aliyun.com/pypi/simple/ --trusted-host mirrors.aliyun.com -c "$SRC_DIR/requirements3.txt" || exit 1
 
 if [ "$BUILD_CX_ORACLE" == "TRUE" ]; then
     ARCH=$(uname -m)
@@ -200,6 +200,7 @@ cd ${RPM_BUILD_ROOT}/usr/obd/workflows && ln -s oceanbase oceanbase-ce && ln -s 
 mv obproxy/3.1.0 obproxy/3.2.1
 cd ${RPM_BUILD_ROOT}/usr/obd/config_parser && ln -s oceanbase oceanbase-ce && ln -s oceanbase oceanbase-standalone && ln -s oceanbase oceanbase.ai
 cd ${RPM_BUILD_ROOT}/usr/obd/optimize && ln -s obproxy obproxy-ce
+sh "$SRC_DIR/rpm/lakehouse-ce-aliases.sh" "${RPM_BUILD_ROOT}/usr/obd" || exit 1
 
 
 # package infomation

@@ -989,7 +989,8 @@ class TimeUtils(SafeStdio):
 
 class Cursor(SafeStdio):
 
-    def __init__(self, ip, port, user='root', tenant='sys', password='', mode='mysql', stdio=None):
+    def __init__(self, ip, port, user='root', tenant='sys', password='', mode='mysql', stdio=None,
+                 connect_timeout=None, read_timeout=None, write_timeout=None):
         self.stdio = stdio
         self.mode = mode
         self.ip = ip
@@ -999,6 +1000,10 @@ class Cursor(SafeStdio):
         self.password = password
         self.cursor = None
         self.db = None
+        self._network_timeouts = {
+            key: value for key, value in (
+                ('connect_timeout', connect_timeout), ('read_timeout', read_timeout),
+                ('write_timeout', write_timeout)) if value is not None}
         self._connect()
         self._raise_exception = False
         self._raise_cursor = None
@@ -1011,6 +1016,14 @@ class Cursor(SafeStdio):
             return "{}@{}".format(self._user, self.tenant)
         else:
             return self._user
+
+    def reset_network_timeouts(self):
+        # Health probes bound both the handshake and SELECT 1. Subsequent
+        # lifecycle statements retain their existing (potentially long) waits.
+        self._network_timeouts.clear()
+        if self.mode == 'mysql' and sys.version_info.major == 3 and self.db:
+            self.db._read_timeout = None
+            self.db._write_timeout = None
 
     @property
     def raise_cursor(self):
@@ -1027,6 +1040,8 @@ class Cursor(SafeStdio):
                 self.stdio.error('python2 only support mysql mode')
                 return False
             self.stdio.verbose('connect %s -P%s -u%s -p******' % (self.ip, self.port, self.user))
+            if self._network_timeouts:
+                raise RuntimeError('Bounded database health probes require Python 3')
             self.db = mysql.connect(host=self.ip, user=self.user, port=int(self.port), passwd=str(self.password))
             self.cursor = self.db.cursor(cursorclass=mysql.cursors.DictCursor)
     else:
@@ -1034,7 +1049,7 @@ class Cursor(SafeStdio):
             if self.mode == 'mysql':
                 self.stdio.verbose('mysql connect %s -P%s -u%s -p******' % (self.ip, self.port, self.user))
                 self.db = mysql.connect(host=self.ip, user=self.user, port=int(self.port), password=str(self.password),
-                                        cursorclass=mysql.cursors.DictCursor, charset='utf8mb4')
+                                        cursorclass=mysql.cursors.DictCursor, charset='utf8mb4', **self._network_timeouts)
                 self.cursor = self.db.cursor()
             elif self.mode == 'oracle':
                 try:
@@ -1106,6 +1121,9 @@ class Cursor(SafeStdio):
                 if sensitive_sql:
                     sanitized_error = RuntimeError(
                         'Sensitive SQL execution failed; details omitted.')
+                    # Preserve only a numeric server code for safe recovery
+                    # decisions; the SQL, arguments and error text stay hidden.
+                    sanitized_error.sql_errno = e.args[0] if e.args and type(e.args[0]) is int else None
                     if hasattr(sanitized_error, '__suppress_context__'):
                         sanitized_error.__suppress_context__ = True
                     raise sanitized_error
@@ -1256,6 +1274,74 @@ class GetStdio(SafeStdio):
     @classmethod
     def stdio(cls, stdio=None):
         return stdio
+
+
+def resolve_tenant_zones(zone_observer_counts, zone_list):
+    if isinstance(zone_list, str):
+        zones = [zone.strip() for zone in zone_list.replace(';', ',').split(',') if zone.strip()]
+    else:
+        zones = list(zone_list or zone_observer_counts)
+    if not zones:
+        raise ValueError('No active Observer zones are available')
+    missing = [zone for zone in zones if zone not in zone_observer_counts]
+    if missing:
+        raise ValueError('No active Observer in zones: %s' % ', '.join(missing))
+    return zones, min(zone_observer_counts[zone] for zone in zones)
+
+
+def check_tenant_sync_mode_support(cursor, deploy_name, stdio):
+    """Check the live strong-sync catalog without changing either tenant.
+
+    A numerically newer build need not contain the 4.4.2.1 strong-sync
+    feature. Empty metadata is different from a failed/unauthorized query.
+    Never probe support by executing an ALTER SYSTEM statement.
+    """
+    catalogs = (('CDB_OB_SYNC_STANDBY_DEST', {'TENANT_ID', 'VALUE'}),
+                ('DBA_OB_TENANTS', {'PROTECTION_MODE'}))
+    for table, required_columns in catalogs:
+        try:
+            rows = cursor.fetchall(
+                'SELECT COLUMN_NAME FROM information_schema.COLUMNS '
+                'WHERE TABLE_SCHEMA=%s AND TABLE_NAME=%s',
+                ('oceanbase', table), raise_exception=True, exc_level='verbose')
+            if rows is False or rows is None:
+                raise RuntimeError('catalog query failed')
+            columns = {str(row.get('COLUMN_NAME', row.get('column_name', ''))).upper()
+                       for row in rows}
+            if not required_columns.issubset(columns):
+                stdio.error(
+                    'Tenant sync-mode changes are not supported by the current kernel in %s: '
+                    'required %s metadata is absent. availability/protection cannot be used; '
+                    'no automatic downgrade to performance will be performed.' % (deploy_name, table))
+                return False
+            # Prove the catalog is actually readable, without fetching any
+            # destination values (which can contain replication credentials).
+            rows = cursor.fetchall(
+                'SELECT %s FROM oceanbase.%s WHERE 1=0' % (', '.join(sorted(required_columns)), table),
+                raise_exception=True, exc_level='verbose')
+            if rows is False or rows is None:
+                raise RuntimeError('catalog access failed')
+        except Exception:
+            stdio.error('Cannot verify tenant sync-mode capability in %s. '
+                        'Check the connection and catalog permissions before retrying; '
+                        'no sync-mode SQL has been issued.' % deploy_name)
+            return False
+    return True
+
+
+def validate_time_zone_offset(cursor, time_zone):
+    # Use the server's range rules; named zones are validated after their
+    # module data is loaded in the tenant, not against SYS's module data.
+    if not time_zone or not str(time_zone).startswith(('+', '-')):
+        return True
+    current = cursor.fetchone('SELECT @@session.time_zone AS time_zone')
+    if not current:
+        return False
+    try:
+        valid = cursor.execute('SET SESSION time_zone=%s', [time_zone])
+    finally:
+        restored = cursor.execute('SET SESSION time_zone=%s', [current['time_zone']])
+    return bool(valid and restored)
 
 
 def get_option(options, key, default=''):

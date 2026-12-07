@@ -94,12 +94,12 @@ def test_custom_java_path_is_preserved():
         ) == '/usr/local/java/bin/java'
 
 
-def test_ocp_start_output_is_not_discarded():
+def test_ocp_start_output_is_discarded_without_unbounded_log():
     for version in ('4.2.1', '4.4.0'):
         source = (ROOT / 'plugins/ocp-server' / version / 'start.py').read_text()
 
-        assert "os.path.join(log_dir, 'ocp-start.log')" in source
-        assert '> /dev/null 2>&1 &' not in source
+        assert 'ocp-start.log' not in source
+        assert 'execute_cmd = "cd {}; {} > /dev/null 2>&1 &".format(home_path, real_cmd)' in source
 
 
 class FakeClient:

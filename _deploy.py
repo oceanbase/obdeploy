@@ -963,12 +963,15 @@ class ClusterConfig(object):
         self._server_conf[server] = conf
         self._cache_server[server] = None
 
+    def get_untyped_global_conf(self):
+        conf = deepcopy(self._default_conf)
+        conf.update(self._get_include_config('config', {}))
+        conf.update(self._original_global_conf)
+        return conf
+
     def _get_unprocessed_global_conf(self):
         if self._unprocessed_global_conf is None:
-            self._unprocessed_global_conf = deepcopy(self._default_conf)
-            self._unprocessed_global_conf.update(self._get_include_config('config', {}))
-            if self._original_global_conf:
-                self._unprocessed_global_conf.update(self._original_global_conf)
+            self._unprocessed_global_conf = self.get_untyped_global_conf()
         return self._unprocessed_global_conf
 
     def get_global_conf(self):

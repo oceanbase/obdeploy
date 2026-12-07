@@ -15,6 +15,8 @@
 
 from __future__ import absolute_import, division, print_function
 
+from tool import resolve_tenant_zones
+
 import time
 
 from requests import options
@@ -104,13 +106,13 @@ def create_standby_resource(plugin_context, config_encrypted, cursor=None, creat
 
                 for row in res:
                     zone_obs_num[str(row['zone'])] = row['num']
-                if not zone_list:
-                    zones = zone_obs_num.keys()
-                else:
-                    zones = zone_list
+                try:
+                    zones, min_unit_num = resolve_tenant_zones(zone_obs_num, zone_list)
+                except ValueError as exc:
+                    error(str(exc))
+                    return plugin_context.return_false()
                 zone_list = "('%s')" % "','".join(zones)
 
-                min_unit_num = min(zone_obs_num.items(), key=lambda x: x[1])[1]
                 unit_num = get_option(options, 'unit_num', min_unit_num)
                 if unit_num > min_unit_num:
                     return error('resource pool unit num is bigger than zone server count')

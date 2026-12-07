@@ -42,16 +42,20 @@ def start(plugin_context, *args, **kwargs):
         remote_pid_path = pid_path(home_path, local_ip, rpc_port)
         expected_option = build_global_option(cluster_config, server, server_config)
 
-        if is_oblogservice_running_with_config(
-                client, home_path, rpc_port, expected_option):
-            running_pid = find_running_pid(client, home_path, rpc_port)
-            stdio.verbose('%s oblogservice is already running with current config, skip start' % server)
-            if running_pid:
-                client.execute_command('echo "%s" > %s' % (running_pid, remote_pid_path))
-            continue
-
         running_pid = find_running_pid(client, home_path, rpc_port)
         if running_pid:
+            same_config = is_oblogservice_running_with_config(
+                client, home_path, rpc_port, expected_option, running_pid)
+            if same_config is None:
+                stdio.stop_loading('fail')
+                stdio.error('cannot read or parse oblogservice configuration on %s '
+                            '(pid %s); keeping the running process' % (server, running_pid))
+                return plugin_context.return_false()
+            if same_config:
+                stdio.verbose('%s oblogservice is already running with current config, skip start' % server)
+                client.execute_command('echo "%s" > %s' % (running_pid, remote_pid_path))
+                continue
+
             stdio.verbose('%s oblogservice config changed, restart process' % server)
             client.execute_command('kill -9 %s' % running_pid)
             time.sleep(1)

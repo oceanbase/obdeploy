@@ -2019,13 +2019,24 @@
   max_value: NULL
   section: OBSERVER
   need_restart: true
-  description_en: whether the observer integrates with the external log service (oblogservice). Only meaningful for oceanbase.ai deployments that depend on oblogservice.
-  description_local: 是否启用外部日志服务（oblogservice）集成。仅在 oceanbase.ai 依赖 oblogservice 部署时生效。
+  description_en: Whether the observer integrates with the matching external log service; oceanbase.ai uses oblogservice, and oceanbase.ai-ce and oceanseek use oblogservice-ce.
+  description_local: 是否启用配套外部日志服务；oceanbase.ai 使用 oblogservice，oceanbase.ai-ce 和 oceanseek 使用 oblogservice-ce。
 - name: shared_storage_info
   require: false
   essential: true
   type: STRING
   default: ''
   need_redeploy: true
-  description_en: Shared storage URL used by ALTER SYSTEM BOOTSTRAP SHARED_STORAGE_INFO. Format like "oss://bucket?host=<endpoint>&access_id=<id>&access_key=<key>&max_iops=<n>&max_bandwidth=<n>". Required when bootstrapping oceanbase.ai with oblogservice.
-  description_local: 用于 ALTER SYSTEM BOOTSTRAP 的 SHARED_STORAGE_INFO 对象存储 URL；oceanbase.ai + oblogservice 部署时必填，示例："oss://bucket?host=<endpoint>&access_id=<id>&access_key=<key>&max_iops=<n>&max_bandwidth=<n>"。
+  description_en: Shared storage URL used by ALTER SYSTEM BOOTSTRAP SHARED_STORAGE_INFO. Format like "oss://bucket?host=<endpoint>&access_id=<id>&access_key=<key>&max_iops=<n>&max_bandwidth=<n>". Required when bootstrapping either lakehouse edition with its matching logservice.
+  description_local: 用于 ALTER SYSTEM BOOTSTRAP 的 SHARED_STORAGE_INFO 对象存储 URL；两种湖库版本启用配套日志服务时均必填，示例："oss://bucket?host=<endpoint>&access_id=<id>&access_key=<key>&max_iops=<n>&max_bandwidth=<n>"。
+
+- name: bootstrap_timeout
+  require: false
+  essential: true
+  type: INT
+  default: 1000
+  min_value: 1
+  max_value: 2147483647
+  need_reload: false
+  description_en: OBD bootstrap timeout in seconds, including SQL execution and waiting for servers to come online.
+  description_local: OBD 初始化超时（秒），包含 SQL 执行和等待节点上线。

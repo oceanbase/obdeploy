@@ -1,0 +1,49 @@
+OMA and OBLoader/OBDumper implementation review — 2026-10-13
+
+OBD branch: codex/oma-loader-tools-4.8
+Target: dev_4.8.0
+MR: https://gitlab.oceanbase-dev.com/oceanbase/ob-deploy/-/merge_requests/996
+Initial implementation: 6af3b6949
+RPM repositories:
+  https://gitlab.oceanbase-dev.com/oceanbase/oma_rpm_build
+  https://gitlab.oceanbase-dev.com/oceanbase/ob_loader_dumper_rpm_build
+
+Three independent reviewers:
+  oma_correctness_review: final PASS
+  oma_compatibility_review: final PASS
+  oma_test_review: final PASS
+All actionable findings resolved; no outstanding code findings.
+
+Resolved findings:
+- Missing Java 8: correctly copy the extracted JRE to versions/.../lib/jre.
+- Java discovery: select Java 8u300+ consistently from JAVA_HOME/PATH,
+  and use that same runtime during validation and execution.
+- Activation: snapshot current and all launchers; restore on profile,
+  launcher or config-save failures, including updates to a new prefix.
+- Release selection: reject lower or identical RPM releases; preserve
+  historical version-only behavior for legacy configs without a release.
+- OMA persistence: retain conf/config and generated data across updates.
+- Archive extraction: reject traversal/link-chain attacks; never write
+  regular archive members through archive-supplied symbolic links.
+- Native RPMs: verify ELF machine against the requested package architecture.
+- Relative paths: preserve caller cwd for inputs/outputs and validate the
+  same execution environment used by launchers.
+
+Verification:
+- python3 -m pytest -q tests: 137 passed (one pre-existing urllib3 warning).
+- OMA RPM: python3 -m unittest discover -s tests -v: 5 passed.
+- Loader/Dumper RPM: same command: 5 passed.
+- Real Linux command test on gaoyunshan.gys@11.161.204.52:
+  /home/gaoyunshan.gys/codex-oma-loader-test/review
+  Real Paramiko 3.4.0, no import stubs; PATH and JAVA_HOME expose Java 17.
+  OBD mirror clone, tool install oma/obloader, private JRE installation,
+  tool update oma/obdumper (OMA across prefixes), launchers, preserved
+  config/conf, uninstall with retained data, and --purge-data all passed.
+  Result: REAL_CLI_PRIVATE_JRE_TEST=PASS.
+
+Evidence limits:
+- OMA/Loader payloads are test fixtures, not official product archives.
+- The JRE fixture RPM carries real host OpenJDK 8u422 binaries with fixture
+  metadata 1.8.0_322 to match the tested dependency; it is NOT for publication.
+- These tests establish the OBD/RPM/Java management paths. Formal vendor
+  archive startup and business-operation validation requires vendor archives.

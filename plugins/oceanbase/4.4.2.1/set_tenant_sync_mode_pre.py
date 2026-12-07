@@ -14,6 +14,7 @@
 # limitations under the License.
 
 from const import MAX_AVAILABILITY, MAX_PROTECTION
+from tool import check_tenant_sync_mode_support
 
 def set_tenant_sync_mode_pre(plugin_context, cursors=None, create_tenant_options=[], standbyro_password='', *args, **kwargs):
     stdio = plugin_context.stdio
@@ -22,15 +23,19 @@ def set_tenant_sync_mode_pre(plugin_context, cursors=None, create_tenant_options
     primary_tenant = cmds[2]
     multi_options = create_tenant_options if create_tenant_options else [plugin_context.options]
 
+    cursors = cursors or {}
     primary_cursor = cursors.get(primary_deploy_name)
     if not primary_cursor:
         stdio.error('Missing cursor for primary.')
         return plugin_context.return_false()
     
     for options in multi_options:
-        sync_mode = getattr(options, 'sync_mode', 'performance').strip().lower()
-        net_timeout = getattr(options, 'net_timeout')
-        health_check_time = getattr(options, 'health_check_time')
+        sync_mode = (getattr(options, 'sync_mode', None) or 'performance').strip().lower()
+        if sync_mode not in ('performance', 'availability', 'protection'):
+            stdio.error('Invalid sync mode: %s.' % sync_mode)
+            return plugin_context.return_false()
+        net_timeout = getattr(options, 'net_timeout', None)
+        health_check_time = getattr(options, 'health_check_time', None)
         if sync_mode != 'availability' and (net_timeout is not None or health_check_time is not None):
             stdio.warn("The parameters --net-timeout and --health-check-time only take effect when --sync-mode=availability.")
         elif sync_mode == 'availability':
@@ -42,6 +47,14 @@ def set_tenant_sync_mode_pre(plugin_context, cursors=None, create_tenant_options
                 return plugin_context.return_false()
 
         if sync_mode in ['availability', 'protection']:
+            standby_deploy_name = plugin_context.cluster_config.deploy_name
+            for deploy_name in (primary_deploy_name, standby_deploy_name):
+                cursor = cursors.get(deploy_name)
+                if not cursor:
+                    stdio.error('Missing cursor for %s.' % deploy_name)
+                    return plugin_context.return_false()
+                if not check_tenant_sync_mode_support(cursor, deploy_name, stdio):
+                    return plugin_context.return_false()
             sql_role = "SELECT TENANT_ROLE FROM oceanbase.DBA_OB_TENANTS WHERE TENANT_NAME = %s"
             res_role = primary_cursor.fetchone(sql_role, (primary_tenant,), raise_exception=False)
             if not res_role:
@@ -54,6 +67,9 @@ def set_tenant_sync_mode_pre(plugin_context, cursors=None, create_tenant_options
 
             sql = "SELECT PROTECTION_MODE FROM oceanbase.DBA_OB_TENANTS WHERE tenant_name = %s"
             res = primary_cursor.fetchone(sql, (primary_tenant,))
+            if not res:
+                stdio.error('Cannot read primary tenant protection mode in %s.' % primary_deploy_name)
+                return plugin_context.return_false()
             protection_mode = res.get('PROTECTION_MODE')
             if protection_mode in [MAX_AVAILABILITY, MAX_PROTECTION]:
                 stdio.error(

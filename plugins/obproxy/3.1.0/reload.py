@@ -15,6 +15,8 @@
 
 from __future__ import absolute_import, division, print_function
 
+import const
+
 
 def reload(plugin_context, new_cluster_config, *args, **kwargs):
     stdio = plugin_context.stdio
@@ -32,7 +34,7 @@ def reload(plugin_context, new_cluster_config, *args, **kwargs):
         'cluster_name': 'appname',
         'observer_root_password': 'root_password'
     }
-    for comp in ['oceanbase', 'oceanbase-ce', 'oceanbase.ai']:
+    for comp in ['oceanbase', 'oceanbase-ce'] + const.COMPS_OB_AI:
         if comp in cluster_config.depends:
             root_servers = {}
             ob_config = cluster_config.get_depend_config(comp)

@@ -18,6 +18,7 @@ from __future__ import absolute_import, division, print_function
 import hashlib
 import os
 import re
+import struct
 import sys
 
 import rpmfile
@@ -31,6 +32,16 @@ import rpmfile
 if sys.version_info.major == 2:
     from backports import lzma
     setattr(sys.modules['rpmfile'], 'lzma', getattr(sys.modules[__name__], 'lzma'))
+
+
+def _extract_uint64(offset, count, store):
+    values = struct.unpack('!' + 'Q' * count, store[offset:offset + 8 * count])
+    return values[0] if count == 1 else values
+
+
+# rpmfile 1.0.8 lacks RPM_INT64_TYPE (used by LONGSIZE for large RPMs).
+# Keep a newer rpmfile's native decoder when it is already available.
+rpmfile.headers.ty_map.setdefault(5, _extract_uint64)
 
 
 class Version(str):
@@ -138,13 +149,19 @@ class Package(PackageInfo):
     def __init__(self, path):
         self.path = path
         with self.open() as rpm:
+            size = rpm.headers.get('longsize')
+            if size is None:
+                size = rpm.headers.get('size')
+                # RPM SIZE is uint32, but rpmfile 1.0.8 decodes it as int32.
+                if size is not None and size < 0:
+                    size += 1 << 32
             super(Package, self).__init__(
                 name = rpm.headers.get('name').decode(),
                 version = rpm.headers.get('version').decode(),
                 release = rpm.headers.get('release').decode(),
                 arch = rpm.headers.get('arch').decode(),
                 md5 = rpm.headers.get('md5').decode(),
-                size = rpm.headers.get('size')
+                size = size
             )
 
     def __str__(self):

@@ -556,7 +556,8 @@ def should_skip_bootstrap(global_conf):
 
 def validate_oblogservice_oceanbase_combo(components, repositories, stdio):
     """logservice is only supported with oceanbase.ai >= OBLOGSERVICE_OB_MIN_VERSION."""
-    if const.COMP_OBLOGSERVICE not in components:
+    logservices = [name for name in const.COMPS_OBLOGSERVICE if name in components]
+    if not logservices:
         return True
     ob_components = [name for name in components if name in const.COMPS_OB]
     if not ob_components:
@@ -564,7 +565,7 @@ def validate_oblogservice_oceanbase_combo(components, repositories, stdio):
     repo_map = {repository.name: repository for repository in (repositories or [])}
     min_version = OBLOGSERVICE_OB_MIN_VERSION
     for comp_name in ob_components:
-        if comp_name != const.COMP_OB_AI:
+        if any(comp_name not in const.OBLOGSERVICE_OB_COMPATIBILITY[name] for name in logservices):
             stdio.error(err.EC_OBLOGSERVICE_UNSUPPORTED_OB_TYPE.format(
                 min_version=min_version, comp=comp_name
             ))
@@ -580,8 +581,8 @@ def validate_oblogservice_oceanbase_combo(components, repositories, stdio):
     return True
 
 
-def get_running_cluster_id(client, home_path):
-    running_option = get_running_global_option(client, home_path)
+def get_running_cluster_id(client, home_path, running_pid=None):
+    running_option = get_running_global_option(client, home_path, running_pid)
     if not running_option:
         return None
     match = re.search(r'cluster_id=(\d+)', running_option)
@@ -601,36 +602,62 @@ def normalize_global_option(option_str):
     return result
 
 
-def get_running_global_option(client, home_path):
-    ret = client.execute_command(
-        "ps -aux | grep '%s/bin/oblogservice -g' | grep -v grep" % home_path
-    )
-    if not ret or not ret.stdout.strip():
+def get_running_global_option(client, home_path, running_pid=None):
+    # ps joins argv with spaces and loses shell quoting. Read the NUL-delimited
+    # argv of the port owner instead, keeping the complete -g value intact.
+    if running_pid is None:
+        ret = client.execute_command(
+            "ps -aux | grep -F -- %s | grep -v grep | awk '{print $2}'"
+            % shlex.quote('%s/bin/oblogservice -g' % home_path)
+        )
+        if not ret:
+            return None
+        pids = ret.stdout.split()
+        if len(pids) != 1:
+            return None
+        running_pid = pids[0]
+    if not re.match(r'^[0-9]+$', str(running_pid)):
         return None
-    line = ret.stdout.strip().split('\n')[0]
-    match = re.search(r"-g\s+'([^']+)'", line)
-    if not match:
-        match = re.search(r'-g\s+"([^"]+)"', line)
-    if not match:
-        match = re.search(r"-g\s+(\S+)", line)
-    return match.group(1) if match else None
+    ret = client.execute_command('cat /proc/%s/cmdline' % running_pid)
+    if not ret or not ret.stdout or not ret.stdout.endswith('\0'):
+        return None
+    argv = ret.stdout[:-1].split('\0')
+    if os.path.normpath(argv[0]) != os.path.normpath('%s/bin/oblogservice' % home_path):
+        return None
+    if argv.count('-g') != 1:
+        return None
+    index = argv.index('-g') + 1
+    if index >= len(argv) or not argv[index].strip():
+        return None
+    option = argv[index]
+    # An unparseable value is unknown, not evidence of a configuration change.
+    keys = set()
+    for part in option.split(','):
+        key, separator, value = part.partition('=')
+        key = key.strip()
+        if not separator or not key or not value.strip() or key in keys:
+            return None
+        keys.add(key)
+    return option
 
 
 def is_oblogservice_running(client, home_path, port, expected_cluster_id):
     running_pid = find_running_pid(client, home_path, port)
     if not running_pid:
         return False
-    running_cluster_id = get_running_cluster_id(client, home_path)
+    running_cluster_id = get_running_cluster_id(client, home_path, running_pid)
     return running_cluster_id == expected_cluster_id
 
 
-def is_oblogservice_running_with_config(client, home_path, port, expected_option):
-    running_pid = find_running_pid(client, home_path, port)
+def is_oblogservice_running_with_config(client, home_path, port, expected_option, running_pid=None):
+    """Return None when the running process configuration cannot be determined."""
+    if running_pid is None:
+        running_pid = find_running_pid(client, home_path, port)
     if not running_pid:
         return False
-    running_option = get_running_global_option(client, home_path)
+    running_option = get_running_global_option(client, home_path, running_pid)
     if not running_option:
-        return False
+        return None
     return normalize_global_option(running_option) == normalize_global_option(expected_option)
 
 
@@ -641,10 +668,11 @@ def detect_running_servers(cluster_config, clients, stdio=None):
         client = clients[server]
         home_path = server_config['home_path']
         port = int(server_config['port'])
-        if not find_running_pid(client, home_path, port):
+        running_pid = find_running_pid(client, home_path, port)
+        if not running_pid:
             continue
         expected_cluster_id = get_cluster_id(cluster_config, server_config)
-        running_cluster_id = get_running_cluster_id(client, home_path)
+        running_cluster_id = get_running_cluster_id(client, home_path, running_pid)
         if running_cluster_id is not None and running_cluster_id != expected_cluster_id:
             if stdio:
                 stdio.verbose(
@@ -659,13 +687,14 @@ def detect_running_servers(cluster_config, clients, stdio=None):
 
 def find_running_pid(client, home_path, port):
     ret = client.execute_command(
-        "ps -aux | grep '%s/bin/oblogservice -g' | grep -v grep | awk '{print $2}'" % home_path
+        "ps -aux | grep -F -- %s | grep -v grep | awk '{print $2}'"
+        % shlex.quote('%s/bin/oblogservice -g' % home_path)
     )
     if not ret or not ret.stdout.strip():
         return None
     for pid in ret.stdout.strip().split('\n'):
         pid = pid.strip()
-        if pid and confirm_port(client, pid, port):
+        if re.match(r'^[0-9]+$', pid) and confirm_port(client, pid, port):
             return pid
     return None
 

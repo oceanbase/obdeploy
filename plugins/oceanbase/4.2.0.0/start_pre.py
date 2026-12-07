@@ -42,7 +42,8 @@ def construct_opts(server_config, param_list, rs_list_opt, cfg_url, cmd, need_bo
         'ocp_monitor_tenant', 'ocp_monitor_username', 'ocp_monitor_password', 'ocp_monitor_db', 'binlog_meta_tenant',
         'ocp_meta_tenant', 'ocp_meta_username', 'ocp_meta_password', 'ocp_meta_db', 'ocp_agent_monitor_password', 'ocp_root_password', 'obshell_port'
     ]
-    get_value = lambda key: "'%s'" % server_config[key] if isinstance(server_config[key], str) else server_config[key]
+    # Changed values can be defaults absent from the explicit server config.
+    get_value = lambda key: "'%s'" % param_list[key] if isinstance(param_list[key], str) else param_list[key]
     opt_str = []
     for key in param_list:
         if key not in not_cmd_opt and key not in not_opt_str and not key.startswith('ocp_meta_tenant_'):
@@ -100,9 +101,12 @@ def start_pre(plugin_context, *args, **kwargs):
         if new_cluster_config:
             old_config = plugin_context.cluster_config.get_server_conf_with_default(server)
             new_config = new_cluster_config.get_server_conf_with_default(server)
+            old_explicit_config = plugin_context.cluster_config.get_server_conf(server)
+            new_explicit_config = new_cluster_config.get_server_conf(server)
             for key in new_config:
                 param_value = new_config[key]
-                if key not in old_config or old_config[key] != param_value:
+                newly_explicit = key in new_explicit_config and key not in old_explicit_config
+                if key not in old_config or old_config[key] != param_value or newly_explicit:
                     start_parameters[key] = param_value
         else:
             start_parameters = server_config

@@ -22,9 +22,10 @@ from _deploy import InnerConfigItem, ObserverIdentity
 
 def bootstrap(plugin_context, *args, **kwargs):
     need_bootstrap = plugin_context.get_variable('need_bootstrap')
-    if not need_bootstrap:
-        return plugin_context.return_true()
     cluster_config = plugin_context.cluster_config
+    # Newly added observers have not joined the cluster yet.
+    if not need_bootstrap and cluster_config.added_servers:
+        return plugin_context.return_true()
     stdio = plugin_context.stdio
     cursor = plugin_context.get_return('connect').get_return('cursor')
     added_components = cluster_config.get_deploy_added_components()
@@ -38,14 +39,35 @@ def bootstrap(plugin_context, *args, **kwargs):
         InnerConfigItem('$_zone_idc'): 'idc'
     }
 
-    stdio.start_loading('oceanbase bootstrap')
     def is_bootstrap():
         sql = "select column_value from oceanbase.__all_core_table where table_name = '__all_global_stat' and column_name = 'baseline_schema_version'"
         ret = cursor.fetchone(sql, raise_exception=False, exc_level='verbose')
-        if ret is False:
+        if not ret:
             return False
         return int(ret.get("column_value")) > 0
 
+    def init_root_password():
+        root_password = global_conf.get('root_password')
+        # connect may have fallen back to the initial empty password.  Only
+        # complete that initialization; never replace an existing password.
+        if root_password and cursor.password == '':
+            sql = 'alter user "root" IDENTIFIED BY %s'
+            if not cursor.execute(sql, [root_password], raise_exception=False):
+                return False
+            cursor.password = root_password
+            cursor.raise_cursor.password = root_password
+        return True
+
+    if not need_bootstrap:
+        if global_conf.get('root_password') and cursor.password == '':
+            if not is_bootstrap():
+                stdio.error('Cannot initialize root password before cluster bootstrap completes')
+                return plugin_context.return_false()
+            if not init_root_password():
+                return plugin_context.return_false()
+        return plugin_context.return_true()
+
+    stdio.start_loading('oceanbase bootstrap')
     if added_components:
         stdio.verbose('bootstrap for components: %s' % added_components)
 
@@ -90,16 +112,18 @@ def bootstrap(plugin_context, *args, **kwargs):
                     sql = 'alter system modify zone %s set %s = %%s' % (zone, inner_config[key])
                     raise_cursor.execute(sql, [zone_config[key]])
 
-            if global_conf.get('root_password') is not None:
-                sql = 'alter user "root" IDENTIFIED BY %s'
-                raise_cursor.execute(sql, [global_conf.get('root_password')])
-                cursor.password = global_conf.get('root_password')
             stdio.stop_loading('succeed')
         except:
             if not is_bootstrap():
                 stdio.stop_loading('fail')
                 return plugin_context.return_false()
             stdio.stop_loading('succeed')
+
+    # Password initialization is independent of whether native bootstrap ran
+    # in this attempt, and its failure must not be swallowed as bootstrap success.
+    if not init_root_password():
+        stdio.stop_loading('fail')
+        return plugin_context.return_false()
 
     # wait for server online
     all_server_online = False

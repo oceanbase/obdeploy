@@ -15,6 +15,8 @@
 
 from __future__ import absolute_import, division, print_function
 
+import const
+
 import json
 import sys
 import time
@@ -292,7 +294,7 @@ def telemetry_info_collect(plugin_context, telemetry_post_data={}, *args, **kwar
         for repository in repositories:
             if repository.name != cluster_config.name:
                 continue
-            is_ob = cluster_config.name in ['oceanbase', 'oceanbase-ce', 'oceanbase.ai']
+            is_ob = cluster_config.name in ['oceanbase', 'oceanbase-ce'] + const.COMPS_OB_AI
 
             for server in cluster_config.servers:
                 data = {}

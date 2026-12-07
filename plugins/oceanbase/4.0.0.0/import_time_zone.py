@@ -18,6 +18,8 @@ from __future__ import absolute_import, division, print_function
 import os
 import time
 
+from pymysql import err
+
 import const
 from tool import Exector, COMMAND_ENV
 from collections import defaultdict
@@ -28,7 +30,7 @@ from _deploy import ObserverIdentity
 tenant_cursor_cache = defaultdict(dict)
 
 
-def exec_sql_in_tenant(sql, cursor, tenant, mode, user='', password='', print_exception=True, retries=20, args=[], stdio=None, cluster_config=None):
+def exec_sql_in_tenant(sql, cursor, tenant, mode, user='', password='', print_exception=True, retries=20, args=[], stdio=None, cluster_config=None, raise_exception=False):
     global tenant_cursor
     if not user:
         user = 'SYS' if mode == 'oracle' else 'root'
@@ -50,8 +52,38 @@ def exec_sql_in_tenant(sql, cursor, tenant, mode, user='', password='', print_ex
                 break
     if not tenant_cursor and retries:
         time.sleep(1)
-        return exec_sql_in_tenant(sql, cursor, tenant, mode, user, password, print_exception=print_exception, retries=retries-1, args=args, stdio=stdio, cluster_config=cluster_config)
-    return tenant_cursor.execute(sql, args=args, raise_exception=False, exc_level='verbose', stdio=stdio) if tenant_cursor else False
+        return exec_sql_in_tenant(sql, cursor, tenant, mode, user, password, print_exception=print_exception, retries=retries-1, args=args, stdio=stdio, cluster_config=cluster_config, raise_exception=raise_exception)
+    return tenant_cursor.execute(sql, args=args, raise_exception=raise_exception, exc_level='verbose', stdio=stdio) if tenant_cursor else False
+
+
+def set_tenant_time_zone(cursor, tenant, mode, time_zone, password='', stdio=None, cluster_config=None):
+    sql = 'SET GLOBAL time_zone=:1' if mode == 'oracle' else 'SET GLOBAL time_zone=%s'
+    named_zone = bool(time_zone) and not str(time_zone).startswith(('+', '-'))
+    # LOAD MODULE DATA can return before the tenant's named-zone cache is
+    # available. Retry only the observed driver-specific unknown-zone errors.
+    for attempt in range(11):
+        try:
+            return exec_sql_in_tenant(sql=sql, args=[time_zone], cursor=cursor,
+                tenant=tenant, mode=mode, password=password, stdio=stdio,
+                cluster_config=cluster_config, raise_exception=True)
+        except Exception as exc:
+            retryable = (mode == 'mysql' and named_zone
+                and isinstance(exc, err.OperationalError) and exc.args and exc.args[0] == 1298)
+            if mode == 'oracle' and named_zone:
+                try:
+                    import cx_Oracle
+                except ImportError:
+                    pass
+                else:
+                    retryable = (isinstance(exc, cx_Oracle.DatabaseError) and exc.args
+                        and getattr(exc.args[0], 'code', None) in (1882, 1298))
+            if not retryable or attempt == 10:
+                if stdio:
+                    stdio.verbose('Failed to set tenant time zone: %s' % exc)
+                return False
+            time.sleep(1)
+    return False
+
 
 def is_support_sdk_import_timezone(version):
     if (version >= '4.2.5.2' and version < '4.3.0.0') or version >= '4.3.5.2':
@@ -104,11 +136,20 @@ def import_time_zone(plugin_context, config_encrypted, create_tenant_options=[],
                     res = cursor.execute(sql, stdio=stdio)
                     if not res:
                         stdio.warn("execute gis sql failed")
+                    time_zone = getattr(options, 'time_zone', '') or client.execute_command('date +%:z').stdout.strip()
+                    if not set_tenant_time_zone(cursor=cursor, tenant=name, mode=mode, time_zone=time_zone, password=root_password if root_password else '', stdio=stdio, cluster_config=cluster_config):
+                        stdio.error('Failed to set tenant time zone')
+                        return plugin_context.return_false()
                 else:
                     time_zone = getattr(options, 'time_zone', '')
                     if not time_zone:
                         time_zone = client.execute_command('date +%:z').stdout.strip()
-                    exec_sql_in_tenant(sql="SET GLOBAL time_zone='%s';" % time_zone, cursor=cursor, tenant=name, mode=mode, password=root_password if root_password else '', cluster_config=cluster_config)
+                    # Establish the tenant cursor without requiring named-zone
+                    # data that the legacy import scripts have not loaded yet.
+                    probe_sql = 'select 1 from DUAL' if mode == 'oracle' else 'select 1'
+                    if not exec_sql_in_tenant(sql=probe_sql, cursor=cursor, tenant=name, mode=mode, password=root_password if root_password else '', stdio=stdio, cluster_config=cluster_config):
+                        stdio.error('Failed to connect to tenant for time zone import')
+                        return plugin_context.return_false()
                     exector_path = getattr(options, 'exector_path', '/usr/obd/lib/executer')
                     exector = Exector(tenant_cursor.ip, tenant_cursor.port, tenant_cursor.user, tenant_cursor.password, exector_path, stdio)
                     time_zone_info_param = os.path.join(repository.repository_dir, 'etc', 'timezone_V1.log')
@@ -117,6 +158,9 @@ def import_time_zone(plugin_context, config_encrypted, create_tenant_options=[],
                         stdio.warn('execute import_time_zone_info.py failed')
                     if not exector.exec_script('import_srs_data.py', repository, param="-h {} -P {} -t {} -p '{}' -f {}".format(tenant_cursor.ip, tenant_cursor.port, name, global_config.get("root_password", ''), srs_data_param)):
                         stdio.warn('execute import_srs_data.py failed')
+                    if not set_tenant_time_zone(cursor=cursor, tenant=name, mode=mode, time_zone=time_zone, password=root_password if root_password else '', stdio=stdio, cluster_config=cluster_config):
+                        stdio.error('Failed to set tenant time zone')
+                        return plugin_context.return_false()
                     break
 
         if mode == 'mysql':
@@ -126,7 +170,7 @@ def import_time_zone(plugin_context, config_encrypted, create_tenant_options=[],
             cmd_str = "obclient -h%s -P%s %s -u%s -A\n"
             no_password_cmd = "obclient -h%s -P%s -u%s -A\n"
         if not tenant_cursor:
-            exec_sql_in_tenant(sql="select 1;", cursor=cursor, tenant=name, mode=mode, password=root_password if root_password else '', cluster_config=cluster_config)
+            exec_sql_in_tenant(sql="select 1;", cursor=cursor, tenant=name, mode=mode, password=root_password if root_password else '', stdio=stdio, cluster_config=cluster_config)
         cmd_str = cmd_str % (tenant_cursor.ip, tenant_cursor.port, f"-p'{root_password}'" if not config_encrypted else '', tenant_cursor.user)
         no_password_cmd = no_password_cmd % (tenant_cursor.ip, tenant_cursor.port, tenant_cursor.user)
         cursors.append(tenant_cursor)

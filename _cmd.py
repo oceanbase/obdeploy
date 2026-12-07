@@ -228,7 +228,7 @@ class ObdCommand(BaseCommand):
                                 DirectoryUtil.copy(obd_part_dir, backup_path, stdio=ROOT_IO)
                             if part != 'config_parser':
                                 for file in glob.glob('%s/*/*/*' % obd_part_dir):
-                                    if COMP_OB_CE in file or COMP_OCP_SERVER_CE in file or (COMP_ODP_CE in file and 'file_map.yaml' in file) or COMP_OB_AI in file:
+                                    if COMP_OB_CE in file or COMP_OCP_SERVER_CE in file or (COMP_ODP_CE in file and 'file_map.yaml' in file) or COMP_OB_AI in file or const.COMP_OBLOGSERVICE_CE in file or const.COMP_OCEANSEEK in file:
                                         continue
                                     if file[obd_path_len:] not in BUILD_PLUGIN_LIST:
                                         FileUtil.rm(file)
@@ -240,7 +240,7 @@ class ObdCommand(BaseCommand):
                         if os.path.exists(root_part_path):
                             if part != 'config_parser':
                                 for file in glob.glob('%s/*/*/*' % obd_part_dir):
-                                    if COMP_OB_CE in file or COMP_OCP_SERVER_CE in file or (COMP_ODP_CE in file and 'file_map.yaml' in file) or COMP_OB_STANDALONE in file or COMP_OB_AI in file:
+                                    if COMP_OB_CE in file or COMP_OCP_SERVER_CE in file or (COMP_ODP_CE in file and 'file_map.yaml' in file) or COMP_OB_STANDALONE in file or COMP_OB_AI in file or const.COMP_OBLOGSERVICE_CE in file or const.COMP_OCEANSEEK in file:
                                         continue
                                     if file[obd_path_len:] not in BUILD_PLUGIN_LIST:
                                         if file.replace(COMP_ODP_CE, COMP_ODP).replace('3.2.1', '3.1.0') in BUILD_PLUGIN_LIST:
@@ -1302,7 +1302,7 @@ class ClusterTenantCreateCommand(ClusterMirrorCommand):
         self.parser.add_option('--charset', type='string', help="Tenant charset.")
         self.parser.add_option('--collate', type='string', help="Tenant COLLATE.")
         self.parser.add_option('--replica-num', type='int', help="Tenant replica number.")
-        self.parser.add_option('--logonly-replica-num', type='int', help="Tenant logonly replica number.")
+        self.parser.add_option('--logonly-replica-num', type='int', help="Tenant LOGONLY replica number. Uses separate FULL and LOGONLY pools. Without locality, the last zones in alphabetical order hold LOGONLY replicas.")
         self.parser.add_option('--tablegroup', type='string', help="Tenant tablegroup.")
         self.parser.add_option('--primary-zone', type='string', help="Tenant primary zone. [RANDOM].", default='RANDOM')
         self.parser.add_option('--locality', type='string', help="Tenant locality.")
@@ -2832,6 +2832,10 @@ class ToolInstallCommand(ObdCommand):
         self.parser.add_option('-p', '--prefix', type='string', help="The install prefix path of tool.")
         self.parser.add_option('-y', '--assumeyes', action='store_true', help="answer yes for all questions", default=False)
         self.parser.add_option('-f', '--force', action='store_true', help="Force install if the tool is already present and conflicts between tools.", default=False)
+        self.parser.add_option('-a', '--agent', dest='agents', action='append', type='string', help="Target agent for skill installation. Supported: codex, claude-code, cursor, gemini-cli, windsurf. Repeat for multiple agents.")
+        self.parser.add_option('-g', '--global', dest='global_scope', action='store_true', help="Install the skill in user scope instead of the current project.", default=False)
+        self.parser.add_option('--project-dir', type='string', help="Project root for a project-scoped skill installation.")
+        self.parser.add_option('--skill-rpm', type='string', help="Install skill from this local oceanbase-deploy-skill noarch RPM without channel fallback.")
 
     def init(self, cmd, args):
         super(ToolInstallCommand, self).init(cmd, args)
@@ -2856,6 +2860,7 @@ class ToolUninstallCommand(ObdCommand):
         super(ToolUninstallCommand, self).__init__('uninstall', 'uninstall tool')
         self.parser.add_option('-y', '--assumeyes', action='store_true', help="answer yes for all questions", default=False)
         self.parser.add_option('-f', '--force', action='store_true', help="Force uninstall if the tool is already required by other tools.", default=False)
+        self.parser.add_option('--purge-data', action='store_true', help="Remove tool data and user configuration.", default=False)
 
     def init(self, cmd, args):
         super(ToolUninstallCommand, self).init(cmd, args)
@@ -2866,6 +2871,7 @@ class ToolUninstallCommand(ObdCommand):
         if self.cmds:
             if self.opts.assumeyes:
                 ROOT_IO.default_confirm = True
+            obd.set_options(self.opts)
             res = obd.uninstall_tool(self.cmds[0])
             return res
         else:
@@ -2890,6 +2896,7 @@ class ToolUpdateCommand(ObdCommand):
         if self.cmds:
             if self.opts.assumeyes:
                 ROOT_IO.default_confirm = True
+            obd.set_options(self.opts)
             res = obd.update_tool(self.cmds[0])
             return res
         else:

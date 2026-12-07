@@ -17,6 +17,62 @@ from __future__ import absolute_import, division, print_function
 
 import time
 
+import const
+
+
+def _shared_storage_arguments(info):
+    # Keep values in the same form accepted by BOOTSTRAP (not URL-decoded).
+    path, separator, query = (info or '').strip().partition('?')
+    fields = {}
+    path_fields = []
+    for field in query.split('&'):
+        key, equals, value = field.partition('=')
+        if key in ('access_id', 'access_key', 'max_iops', 'max_bandwidth'):
+            if not equals or key in fields:
+                raise ValueError('invalid shared_storage_info parameters')
+            fields[key] = value
+        else:
+            path_fields.append(field)
+    if not separator or not path or not fields.get('access_id') or not fields.get('access_key'):
+        raise ValueError('shared_storage_info requires a path and access_id/access_key')
+    bandwidth = fields.get('max_bandwidth') or '0B'
+    if bandwidth.isdigit():
+        bandwidth += 'B'
+    return (path + '?' + '&'.join(path_fields),
+            'access_id=%s&access_key=%s' % (fields['access_id'], fields['access_key']),
+            'max_iops=%s&max_bandwidth=%s' % (fields.get('max_iops') or '0', bandwidth))
+
+
+def _ensure_shared_storage(cursor, zone, info, timeout, stdio):
+    query = "select state from oceanbase.DBA_OB_ZONE_STORAGE where zone = %s and used_for = 'ALL'"
+    deadline = time.time() + timeout
+    added = False
+    while True:
+        rows = cursor.fetchall(query, (zone,))
+        if rows is False:
+            return False
+        states = set(row['state'].upper() for row in rows)
+        if states and states <= {'ADDED', 'ROTATED'}:
+            return True
+        if states - {'ADDING', 'ROTATING', 'ADDED', 'ROTATED'}:
+            stdio.error('Shared storage for zone %s is not available', zone)
+            return False
+        if not rows and not added:
+            try:
+                path, access_info, attribute = _shared_storage_arguments(info)
+            except ValueError as exc:
+                stdio.error(str(exc))
+                return False
+            sql = 'alter system add shared_storage_dest path = %s access_info = %s attribute = %s for all zone = %s'
+            if cursor.execute(sql, (path, access_info, attribute, zone)) is False:
+                return False
+            added = True
+            continue
+        if time.time() >= deadline:
+            stdio.error('Timed out waiting for shared storage in zone %s', zone)
+            return False
+        time.sleep(1)
+
 
 def scale_out(plugin_context, cursor=None, *args, **kwargs):
     if not cursor:
@@ -36,6 +92,9 @@ def scale_out(plugin_context, cursor=None, *args, **kwargs):
     options = plugin_context.options
     stdio.start_loading('scaling out')
     server_configs = {}
+    global_conf = cluster_config.get_global_conf()
+    shared_storage = global_conf.get('mode') == 'shared_storage' or (
+        cluster_config.name in const.COMPS_OB_AI and global_conf.get('enable_logservice'))
     for server in cluster_config.added_servers:
         server_config = cluster_config.get_server_conf_with_default(server)
         server_configs[server]=server_config
@@ -45,7 +104,8 @@ def scale_out(plugin_context, cursor=None, *args, **kwargs):
         if ret is False:
             error("Failed to search zone %s", zone)
             return False
-        if not ret:
+        new_zone = not ret
+        if new_zone:
             if not zone_region:
                 ret = cursor.fetchone('select * from oceanbase.__all_zone where name = "region" limit 1')
                 if ret:
@@ -54,11 +114,23 @@ def scale_out(plugin_context, cursor=None, *args, **kwargs):
             if not cursor.execute('alter system add zone %s region %s '%(zone, zone_region)):
                 error("Failed to add zone %s", zone)
                 return False
-            if not cursor.execute('alter system start zone %s', zone):
-                error("Failed to start zone %s", zone)
-                return False
         else:
             stdio.verbose("Zone %s already exists", zone)
+        start_zone = new_zone
+        if shared_storage:
+            # Also repair an interrupted expansion where ADD ZONE already committed.
+            if not _ensure_shared_storage(cursor, zone, global_conf.get('shared_storage_info'),
+                                          get_option('scale_out_timeout', 3600), stdio):
+                error("Failed to prepare shared storage for zone %s", zone)
+                return False
+            zone_state = cursor.fetchone('select status from oceanbase.DBA_OB_ZONES where zone = %s', zone)
+            if not zone_state:
+                error("Failed to query status for zone %s", zone)
+                return False
+            start_zone = zone_state['status'].upper() == 'INACTIVE'
+        if start_zone and cursor.execute('alter system start zone %s', zone) is False:
+            error("Failed to start zone %s", zone)
+            return False
         ret = cursor.fetchone("select * from oceanbase.__all_server where svr_ip=%s and inner_port=%s", (server.ip, server_config['mysql_port']))
         if ret:
             stdio.verbose("Server '%s:%s' already exists", server.ip, server_config['mysql_port'])

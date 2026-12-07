@@ -1,0 +1,4 @@
+- src_path: oma
+  target_path: ''
+  type: dir
+  require: openjdk-jre

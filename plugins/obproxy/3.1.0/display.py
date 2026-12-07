@@ -14,6 +14,8 @@
 # limitations under the License.
 from __future__ import absolute_import, division, print_function
 
+import const
+
 from const import ENCRYPT_PASSWORD
 
 
@@ -65,7 +67,7 @@ def display(plugin_context, cursor, config_encrypted, display_encrypt_password='
         "ip": ip,
         "port": port
     }
-    for comp in ['oceanbase', 'oceanbase-ce', 'oceanbase.ai']:
+    for comp in ['oceanbase', 'oceanbase-ce'] + const.COMPS_OB_AI:
         if comp in cluster_config.depends:
             ob_config = cluster_config.get_depend_config(comp)
             if not ob_config:

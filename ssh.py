@@ -24,7 +24,7 @@ from glob import glob
 from pathlib import Path
 from copy import copy
 
-from subprocess32 import Popen, PIPE
+from subprocess32 import DEVNULL, Popen, PIPE
 
 # paramiko import cryptography 模块在python2下会报不支持警报
 warnings.filterwarnings("ignore")
@@ -196,6 +196,27 @@ class LocalClient(SafeStdio):
             stdio.verbose(verbose_msg)
             stdio.exception('')
             return SshReturn(code, output, error)
+
+    @staticmethod
+    def execute_command_background_argv(command, env=None, stdio=None):
+        """Start a detached local process without invoking a shell."""
+        stdio.verbose('local background execute argv: %s ' % command, end='')
+        try:
+            Popen(
+                command,
+                env=LocalClient.init_env(env),
+                shell=False,
+                stdin=DEVNULL,
+                stdout=DEVNULL,
+                stderr=DEVNULL,
+                start_new_session=True,
+            )
+            return SshReturn(0, '', '')
+        except Exception as e:
+            error = str(e)
+            stdio.verbose('exited code 255, error output:\n%s' % error)
+            stdio.exception('')
+            return SshReturn(255, '', error)
 
 
     @staticmethod

@@ -18,10 +18,10 @@ from __future__ import absolute_import, division, print_function
 import os
 import platform
 import re
+import uuid
 
 from _plugin import InstallPlugin
 from _deploy import InnerConfigKeywords
-from tool import YamlLoader
 from _rpm import Version
 from const import PLATFORM_DARWIN
 
@@ -130,6 +130,102 @@ def install_repo(plugin_context, obd_home, install_repository, install_plugin, c
 
     is_ln_install_mode = cluster_config.is_ln_install_mode()
 
+    def is_local_controller_repository(path):
+        return (
+            bool(getattr(client, '_is_local', False)) and
+            os.path.realpath(install_repository.repository_dir) ==
+            os.path.realpath(path)
+        )
+
+    def cleanup_remote_path(path):
+        client.add_env('_obd_transfer_path', path, True)
+        return client.execute_command('rm -rf "${_obd_transfer_path}"')
+
+    def validate_controller_repository():
+        for file_item in install_file_items:
+            file_path = os.path.join(
+                install_repository.repository_dir, file_item.target_path)
+            if file_item.type == InstallPlugin.FileItemType.DIR:
+                valid = os.path.isdir(file_path)
+                path_type = 'directory'
+            else:
+                valid = os.path.isfile(file_path)
+                path_type = 'file'
+            if not valid:
+                stdio.error(
+                    "Repository {} {} does not exist".format(
+                        path_type, file_path))
+                return False
+        return True
+
+    # Normalize the actual uploaded tree: rsync can overwrite inherited groups,
+    # and uploads dereference directory links not traversed by a local walk.
+    directory_metadata_script = (
+            "'get_metadata() { "
+            'stat -L -c "%a:%u:%g" "$1" 2>/dev/null || '
+            'stat -L -f "%Op:%u:%g" "$1"; }; '
+            'target=$1; staged=$2; shift 2; '
+            'for directory do '
+            'source="$target${directory#"$staged"}"; '
+            'if [ -d "$source" ]; then '
+            'metadata=$(get_metadata "$source") || exit 1; '
+            'mode=${metadata%%:*}; owner=${metadata#*:}; '
+            'mode=$(printf "%o" "$((0$mode & 07777))") || exit 1; '
+            'else '
+            'parent_metadata=$(get_metadata "${directory%/*}") || exit 1; '
+            'parent_mode=${parent_metadata%%:*}; '
+            '[ "$((0$parent_mode & 02000))" -ne 0 ] || continue; '
+            'metadata=$(get_metadata "$directory") || exit 1; '
+            'mode=${metadata%%:*}; owner=${metadata#*:}; '
+            'mode=$(printf "%o" "$(((0$mode & 07777) | 02000))") || exit 1; '
+            'owner="${owner%%:*}:${parent_metadata##*:}"; '
+            'fi; '
+            'chown "$owner" "$directory" && '
+            'chmod "$mode" "$directory" || exit 1; '
+            'if [ "$((0$mode & 02000))" -ne 0 ]; then '
+            'group=${owner#*:}; '
+            'for entry in "$directory"/* "$directory"/.[!.]* "$directory"/..?*; do '
+            'if [ -L "$entry" ]; then '
+            'chgrp -h "$group" "$entry" || exit 1; '
+            'elif [ -f "$entry" ]; then '
+            'file_metadata=$(get_metadata "$entry") || exit 1; '
+            'if [ "${file_metadata##*:}" != "$group" ]; then '
+            'file_mode=${file_metadata%%:*}; '
+            'file_mode=$(printf "%o" "$((0$file_mode & 07777))") || exit 1; '
+            'chgrp "$group" "$entry" && chmod "$file_mode" "$entry" || exit 1; '
+            'fi; fi; done; fi; '
+            "done' sh "
+    )
+
+    def replace_remote_path(staged_path, target_path):
+        backup_path = '{}.obd-backup-{}'.format(target_path, uuid.uuid4().hex)
+        client.add_env('_obd_staged_path', staged_path, True)
+        client.add_env('_obd_target_path', target_path, True)
+        client.add_env('_obd_backup_path', backup_path, True)
+        # find visits parents before children: new subdirectories inherit their
+        # normalized parent's setgid group; existing ones keep their own policy.
+        # Uploaded file contents and modes remain authoritative.
+        if not client.execute_command(
+            'find "${_obd_staged_path}" -type d -exec sh -c ' +
+            directory_metadata_script +
+            '"${_obd_target_path}" "${_obd_staged_path}" {} +'
+        ):
+            return False
+        return client.execute_command(
+            'rm -rf "${_obd_backup_path}" && '
+            'if [ -e "${_obd_target_path}" ] || [ -L "${_obd_target_path}" ]; then '
+            'mv "${_obd_target_path}" "${_obd_backup_path}" || exit 1; '
+            'fi && '
+            'if mv "${_obd_staged_path}" "${_obd_target_path}"; then '
+            'rm -rf "${_obd_backup_path}"; '
+            'else '
+            'if [ -e "${_obd_backup_path}" ] || [ -L "${_obd_backup_path}" ]; then '
+            'mv "${_obd_backup_path}" "${_obd_target_path}"; '
+            'fi; '
+            'exit 1; '
+            'fi'
+        )
+
     # remote install repository
     stdio.start_loading('Remote %s repository install' % install_repository)
     stdio.verbose('Remote %s repository integrity check' % install_repository)
@@ -149,43 +245,67 @@ def install_repo(plugin_context, obd_home, install_repository, install_plugin, c
             else:
                 install_path = remote_home_path
             client.execute_command('mkdir -p {}'.format(install_path))
-        remote_repository_data_path = os.path.join(install_path, '.data')
-        remote_repository_data = client.execute_command('cat %s' % remote_repository_data_path).stdout
-        stdio.verbose('%s %s install check' % (server, install_repository))
-        try:
-            yaml_loader = YamlLoader(stdio=stdio)
-            data = yaml_loader.loads(remote_repository_data)
-            if not data:
-                stdio.verbose('%s %s need to be installed ' % (server, install_repository))
-            elif data == install_repository:
-                # Version sync. Check for damages (TODO)
-                stdio.verbose('%s %s has installed ' % (server, install_repository))
+        # The controller repository is authoritative. A remote .data file can
+        # remain unchanged even when files in that repository were replaced.
+        # Stage the complete repository before replacing the shared remote
+        # path so failed transfers cannot damage existing deployments.
+        if is_ln_install_mode:
+            if not validate_controller_repository():
+                stdio.stop_loading('fail')
+                return False
+            if is_local_controller_repository(install_path):
+                stdio.verbose('%s uses the controller repository directly' % server)
                 if not install_to_home_path():
                     stdio.error("Failed to install repository {} to {}".format(install_repository, remote_home_path))
+                    stdio.stop_loading('fail')
                     return False
                 continue
-            else:
-                stdio.verbose('%s %s need to be updated' % (server, install_repository))
-        except:
-            stdio.exception('')
-            stdio.verbose('%s %s need to be installed ' % (server, install_repository))
+            transfer_path = '{}.obd-upload-{}'.format(install_path, uuid.uuid4().hex)
+            if not cleanup_remote_path(transfer_path):
+                stdio.stop_loading('fail')
+                return False
+            client.add_env('_obd_transfer_path', transfer_path, True)
+            if not client.execute_command('mkdir -p "${_obd_transfer_path}"'):
+                stdio.stop_loading('fail')
+                return False
+        else:
+            transfer_path = install_path
 
         stdio.verbose('%s %s installing' % (server, install_repository))
         sub_io = stdio.sub_io()
         for file_item in install_file_items:
             file_path = os.path.join(install_repository.repository_dir, file_item.target_path)
-            remote_file_path = os.path.join(install_path, file_item.target_path)
+            remote_file_path = os.path.join(transfer_path, file_item.target_path)
             if file_item.type == InstallPlugin.FileItemType.DIR:
-                if os.path.isdir(file_path) and not client.put_dir(file_path, remote_file_path, stdio=sub_io):
+                if not os.path.isdir(file_path):
+                    if not is_ln_install_mode:
+                        continue
+                    cleanup_remote_path(transfer_path)
+                    stdio.error("Repository directory {} does not exist".format(file_path))
+                    stdio.stop_loading('fail')
+                    return False
+                if not client.put_dir(file_path, remote_file_path, stdio=sub_io):
+                    if is_ln_install_mode:
+                        cleanup_remote_path(transfer_path)
                     stdio.stop_loading('fail')
                     return False
             else:
                 if not client.put_file(file_path, remote_file_path, stdio=sub_io):
+                    if is_ln_install_mode:
+                        cleanup_remote_path(transfer_path)
                     stdio.stop_loading('fail')
                     return False
         if is_ln_install_mode:
-            # save data file for later comparing
-            client.put_file(install_repository.data_file_path, remote_repository_data_path, stdio=sub_io)
+            staged_repository_data_path = os.path.join(transfer_path, '.data')
+            if not client.put_file(install_repository.data_file_path, staged_repository_data_path, stdio=sub_io):
+                cleanup_remote_path(transfer_path)
+                stdio.stop_loading('fail')
+                return False
+            if not replace_remote_path(transfer_path, install_path):
+                cleanup_remote_path(transfer_path)
+                stdio.error("Failed to replace repository {} on {}".format(install_repository, server))
+                stdio.stop_loading('fail')
+                return False
             # link files to home_path
             if not install_to_home_path():
                 stdio.error("Failed to install repository {} to {}".format(install_repository, remote_home_path))
