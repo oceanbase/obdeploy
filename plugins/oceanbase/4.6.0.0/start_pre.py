@@ -18,6 +18,7 @@ import json
 import os.path
 from tool import FileUtil
 from collections import OrderedDict
+from shlex import quote
 
 import const
 from _deploy import ObserverIdentity, ObserverIdentityError
@@ -47,9 +48,10 @@ def construct_opts(server_config, param_list, rs_list_opt, cfg_url, cmd, need_bo
         'redo_dir', 'clog_dir', 'ilog_dir', 'slog_dir', '$_zone_idc', 'production_mode',
         'ocp_monitor_tenant', 'ocp_monitor_username', 'ocp_monitor_password', 'ocp_monitor_db', 'binlog_meta_tenant',
         'ocp_meta_tenant', 'ocp_meta_username', 'ocp_meta_password', 'ocp_meta_db', 'ocp_agent_monitor_password', 'ocp_root_password', 'obshell_port',
-        'shared_storage_info'
+        'shared_storage_info', 'bootstrap_timeout'
     ]
-    get_value = lambda key: "'%s'" % server_config[key] if isinstance(server_config[key], str) else server_config[key]
+    # Changed values can be defaults absent from the explicit server config.
+    get_value = lambda key: "'%s'" % param_list[key] if isinstance(param_list[key], str) else param_list[key]
     opt_str = []
     for key in param_list:
         if key not in not_cmd_opt and key not in not_opt_str and not key.startswith('ocp_meta_tenant_'):
@@ -110,9 +112,31 @@ def start_pre(plugin_context, *args, **kwargs):
     # user set it at global or per-server scope in yaml.
     global_conf = cluster_config.get_global_conf()
     ai_logservice_enabled = (
-        cluster_config.name == const.COMP_OB_AI
+        cluster_config.name in const.COMPS_OB_AI
         and bool(global_conf.get('enable_logservice'))
     )
+
+    shared_storage = False
+    if ai_logservice_enabled:
+        for server in cluster_config.servers:
+            server_config = cluster_config.get_server_conf(server)
+            if server_config.get('mode') != 'shared_storage':
+                continue
+            shared_storage = True
+            if not need_bootstrap or planned_identity:
+                break
+            data_dir = server_config.get('data_dir') or os.path.join(server_config['home_path'], 'store')
+            # LogService-backed observers may have no local sys tenant CLOG.
+            # The sys tenant's persisted storage log still lives on Observer.
+            sstable = quote(os.path.join(data_dir, 'sstable'))
+            result = clients[server].execute_command(
+                'cd %s && find . -maxdepth 3 -path "./1_0/slog/*" -type f -size +0c -print -quit' % sstable)
+            if not result:
+                stdio.error('Failed to inspect shared-storage Observer state on %s in %s' % (server, data_dir))
+                return plugin_context.return_false()
+            if result.stdout.strip():
+                need_bootstrap = False
+                break
 
     scenario = cluster_config.get_global_conf_with_default().get('scenario')
     need_bootstrap and stdio.print('cluster scenario: %s' % scenario)
@@ -158,9 +182,12 @@ def start_pre(plugin_context, *args, **kwargs):
         if new_cluster_config:
             old_config = plugin_context.cluster_config.get_server_conf_with_default(server)
             new_config = new_cluster_config.get_server_conf_with_default(server)
+            old_explicit_config = plugin_context.cluster_config.get_server_conf(server)
+            new_explicit_config = new_cluster_config.get_server_conf(server)
             for key in new_config:
                 param_value = new_config[key]
-                if key not in old_config or old_config[key] != param_value:
+                newly_explicit = key in new_explicit_config and key not in old_explicit_config
+                if key not in old_config or old_config[key] != param_value or newly_explicit:
                     start_parameters[key] = param_value
         else:
             start_parameters = server_config
@@ -212,6 +239,7 @@ def start_pre(plugin_context, *args, **kwargs):
 
     plugin_context.set_variable('scale_out', scale_out)
     plugin_context.set_variable('need_bootstrap', need_bootstrap)
+    plugin_context.set_variable('shared_storage_recovery', shared_storage and not need_bootstrap and not scale_out)
     plugin_context.set_variable('clusters_cmd', clusters_cmd)
 
     return plugin_context.return_true()

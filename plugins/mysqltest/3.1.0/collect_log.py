@@ -15,6 +15,8 @@
 
 from __future__ import absolute_import, division, print_function
 
+import const
+
 import os
 
 
@@ -43,7 +45,7 @@ def collect_log(plugin_context, env, test_name=None, *args, **kwargs):
     ob_component = env["component"]
 
     if is_obproxy:
-        intersection = list({'oceanbase', 'oceanbase-ce', 'oceanbase-standalone', 'oceanbase.ai'}.intersection(set(cluster_config.depends)))
+        intersection = list(set(const.COMPS_OB).intersection(set(cluster_config.depends)))
         if not intersection:
             stdio.warn('observer config not in the depends.')
             return

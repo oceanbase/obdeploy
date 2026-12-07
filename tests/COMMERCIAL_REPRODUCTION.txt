@@ -1,0 +1,108 @@
+商业版 OceanBase 4.6.0.1：OBD 复现与回归说明
+
+来源报告：
+https://yuque.antfin.com/zanweibo.zwb/sctfzo/difgl4t2gx2wimod
+测试制品：
+https://work.oceanbase-dev.com/obartifact/project/plan/builds/detail?projectName=oceanbase&projectType=rpm&planTag=977000001&buildNum=1
+
+跟踪缺陷（OBD 4.8.0）：
+https://project.alipay.com/project/W24001004950/P24001006922/workitemDetail?openWorkItemId=2026101600119827628&status=status
+关联 MR：https://gitlab.oceanbase-dev.com/oceanbase/ob-deploy/-/merge_requests/998
+
+基线及环境
+- 报告基线源码：4628d06cfc0165e01cf5a843fe075289ad732599。
+- 实测源码基线属于 dev_4.8.0；基线可执行文件按报告的 4.7 版本标记构建。
+- oceanbase-4.6.0.1-101020012026100319.al8.x86_64.rpm。
+- 主包 SHA256：f68421d9de552b230ceda545a0c99bc8d0713585d552056624dd64b6676cd334。
+- obproxy-4.3.6.4-42026070723.al8.x86_64.rpm。
+- 4 台独立池化机器；Alibaba Cloud Linux 3、x86_64。
+- 3 个 Zone，Zone1 两台 Observer，Zone2/Zone3 各一台。
+- 另建单节点备库及单节点 OceanBase + ODP，用于主备和密码回归。
+- 所有复现及回归使用构建后的真实 obd 可执行文件；SQL 用于独立核对实际状态。
+- Oracle 驱动按 OBD 打包规范从 OBCI 2.1.1 RPM 的 cx_Oracle 8.3.0 源码构建，实测连接与绑定参数成功。
+
+本分支修复范围
+F08：ODP 继承密码缺失/null 时保留数据库密码；显式空字符串仍保留原有重设语义。
+F10/F11：用户新显式指定的配置，即使等于插件默认值，也必须用于启动或 reload。
+F12：Unit 数量按选中的 Zone 的 Observer 数校验，覆盖普通租户及备租户资源规划。
+F13：新版 LOAD MODULE DATA 分支也设置租户时区；MySQL/Oracle 均使用绑定参数。非法数字偏移在创建资源前校验。
+F14：字符集、MySQL 排序规则在创建资源前校验；确定性的创建拒绝只清理本次新建且未分配的资源。
+F15：Oracle OLAP 模板 HEAP 设置不适用时明确提示，保留 INDEX；没有改变内核的 Oracle 表组织能力。
+F16：--logonly-replica-num 使用独立 FULL/LOGONLY 资源池；显式 locality 匹配分配的 Zone。
+F17：failover 初始数据库连接及 SELECT 1 健康探测使用有限网络超时；握手、认证、SQL 探测不确定时拒绝切换。
+新增：drop tenant 清理该租户的全部资源池，最后清理无其他资源池引用的 Unit；修复原错误处理器无消息时的异常。
+
+回归步骤和判定
+1. 在隔离集群生成非空 SYS 密码。ODP 依赖 OceanBase，配置中省略 observer_root_password，修改无关动态参数并 reload。
+   再分别测试 observer_root_password: null 和显式空字符串。
+   省略/null：原密码继续有效，空密码登录失败，元数据密码非空。
+   显式空字符串：保留用户主动重设密码的既有语义；测试后恢复原密码。
+2. 先不指定 stack_size，编辑为 1M，执行 obd cluster restart <cluster> --wp。
+   查询 GV$OB_PARAMETERS，所有节点实际应为 1M；2M 作为正向对照。
+   不指定 syslog_level，再显式配置 INFO 并 reload，实际应变为 INFO。
+   将已生效的 stack_size=2M 从 YAML 删除，再执行 restart --wp，必须恢复插件默认 1M，不能在停止 Observer 后因缺少显式字段而抛 KeyError。
+   对 syslog_level 从 WARN 删除并恢复默认 INFO 同样覆盖；参数恢复默认不应重新写成用户显式配置。
+3. 每个步骤分别运行 MySQL 和 Oracle 模式：
+   obd cluster tenant create <cluster> -n <name> --mode <mysql|oracle> --memory-size 2G --log-disk-size 2G --max-cpu 1 --max-iops 10000 --min-iops 1024 --iops-weight 1 --time-zone +05:30
+   MySQL 全局/会话 time_zone 均应为 +05:30；Oracle 新会话 SESSIONTIMEZONE 应为 +05:30。
+   对新租户再覆盖命名时区 Asia/Shanghai。LOAD MODULE DATA 返回后缓存可能尚未生效：实测 MySQL 1298、Oracle 1882/1298 在约 5 秒后恢复。
+   仅对上述驱动时区错误每秒重试，最多等待 10 秒；非法名称耗尽后仍失败，认证、网络及其他 SQL 错误不重试。
+4. 使用 --charset not_a_charset 或 --time-zone +99:99，命令失败；DBA_OB_RESOURCE_POOLS、DBA_OB_UNIT_CONFIGS 中不应出现本次租户名前缀资源。
+   改为有效参数再用同名执行，不能因本次非法参数留下资源而失败。
+5. Zone1 两台节点、其他 Zone 一台节点：
+   加 --zone-list zone1 --unit-num 2，命令成功，实际 DBA_OB_UNITS 数为 2。
+6. 在本轮隔离测试集群先配置并检查：
+   ALTER SYSTEM SET zone_deploy_mode='hetero' TENANT='seed';
+   ALTER SYSTEM SET enable_logonly_replica=true TENANT='seed';
+   使用 --replica-num 3 --logonly-replica-num 1 --locality 'F@zone1,F@zone2,L@zone3'。
+   再不指定 locality，验证默认 FULL/LOGONLY 布局和带/不带自定义 variables 的 SQL，不能出现数字后直接拼接 1set 的语法错误。
+   默认 locality 必须显式匹配实际分配的 FULL/LOGONLY 池，覆盖数据库返回 Zone 顺序不一致的情况；用户指定的 locality 保持原值。
+   实际池类型和 Unit 数必须为 FULL=2、LOGONLY=1；删除租户后全部相关池和未共享 Unit 均消失。
+   本分支不自动修改其他租户或租户 seed。LOGONLY 路径当前支持每个选中 Zone 一个副本的布局；复杂 locality 应先校验，不能留下半成品。
+7. 同一 Unit 被其他资源池引用时，删除本次租户不得删除共享 Unit。
+   连接/DDL 超时属于结果不确定，不能依靠“查询暂时无租户”自动破坏潜在已提交资源。
+8. Oracle 租户执行 obd cluster tenant optimize <cluster> <tenant> -o olap。
+   应明确提示 HEAP 不适用于该模式；实际 default_table_organization 仍为 INDEX。MySQL HEAP 继续应用。
+9. 对新建、已验证正常且有 OBD 主备关系的备租户执行 failover。
+   测试中只暂停本轮主库的 Observer，必须先建立独立 SIGCONT 看门狗并核对 PID/cwd。
+   TCP 接受连接但握手不响应：命令须在有限时间退出，提示无法验证健康而拒绝切换；备租户角色仍为 STANDBY。
+   检查已恢复所有主库进程，并确认 OBD 锁释放。分别覆盖 MySQL、Oracle。
+
+仍需独立处理的报告项
+- F01–F07：商业包没有 obshell，recover、切换日志源、备份配置、备份/恢复、show/cancel 均被强制 obshell 前置依赖拦住。
+  需要商业版 SQL 运维路径，或明确配套 obshell 安装及能力验证。本分支未实现这组功能。
+  实测仅证明共同前置阻断，没有把不存在任务的 cancel 当成真实运行任务取消验证。
+- F09：该商业内核不提供 sync_standby_dest；MAXIMIZE PERFORMANCE SQL 也被拒绝。
+  强同步创建可先创建出正常的弱同步备租户，然后命令失败。需要提前能力检查及失败状态说明，不能把 protection/availability 静默降级为 performance。
+- U05：OBAgent 4.2.2 原 SQL 约 9.9 秒触发 4012；补充租户/SQL 类型关联以及 +inf 节点过滤、租户分组后约 0.14 秒完成。
+  归属 OBAgent SQL 模板，本分支没有修改 OBAgent 制品。
+- U06：直接在租户执行 FLUSH PLAN CACHE 后，内核视图 MEM_USED 出现负值；归属商业内核，不能将指标截断为零来掩盖。
+- U04：重启后首次业务连接可出现 8001。本轮多次重启后约 3–6 秒恢复业务连接；未复现持续不恢复。
+  本分支未宣称修复内核初始化，也未完成长时间压力/网络分区验证。
+
+测试记录
+- 最终本地 pytest tests 全套结果及真实命令回归结论见 MR 描述和本地 RESULTS.txt。
+- 原始命令/PTY 日志含测试凭据，仅保存在权限受限的测试目录；不要提交这些日志或凭据到仓库。
+- 租户删除后 Unit 回收可能等待 unit_gc_wait_time（本轮默认约 1 分钟），下一轮需先确认可用容量。
+
+2026-10-16 三方独立 Review 补充（本轮真实重测前的历史记录）
+- 字符集和排序规则校验对 utf8 / utf8mb3 / UTF8 使用 utf8mb4 规范名称，保留合法别名。
+- Legacy 时区分支先连接租户、导入 timezone_V1.log，再设置及校验命名时区；覆盖 MySQL/Oracle 的 Asia/Shanghai 和设置失败分支。
+- Failover 在第二条 show databases 和连接身份检查完成前保留网络超时；已连接但 SQL 健康不确定时拒绝继续，成功后为生命周期 SQL 清除探测超时。
+- 新增 13 项回归，专项共 87 项，全套共 208 项通过。包括真实 PyMySQL + socket 的第二条 SQL 无响应测试，不能仅用 mock 推断读超时行为。
+- 当时新增修复仅完成本地验证；10 月 14 日池化租约已到期，没有访问旧 IP。后续新机器重新实测结果见下节。
+
+
+2026-10-16 最终真实环境验证
+- 最终生产代码：66c6c4efcb2e72efc40ef83fd42488eb35047d77，实际编译的 obd 4.8.0.2026101605。
+- 四台新池化机器，Alibaba Cloud Linux 3 / x86_64；商业 OceanBase 4.6.0.1、ODP 4.3.6.4；4节点/3Zone主库、单节点备库及OB+ODP。
+- 最终二进制三轮实际命令：18次租户创建、18次删除、12次非法参数拒绝；36次删除后资源查询和24次预校验查询为空。
+- 两种模式均覆盖命名/数字时区、字符集别名、单Zone两Unit、默认/显式FULL+LOGONLY布局及换Zone；共享Unit保留/最后引用清理通过。
+- 两模式performance主备实际回放40行、校验和820；健康和暂停主库时实际failover拒绝，暂停场景各约24秒退出，备库仍STANDBY/NORMAL，主库进程和业务恢复。
+- 增删租户同期持续读写1801.75秒：MySQL 3574次、Oracle 3562次，零错误。
+- 随后独立静态运行1801.74秒：MySQL 3568次、Oracle 3577次，零错误；直连和ODP各7001次新连接查询，零错误。
+- 静态运行期间6个Observer及ODP的PID不变；Oracle备库计数最终与主库一致（3577）。
+- 本轮重启路径在cea20b9c5构建上两轮共6次真实restart --wp通过；之后相关源码哈希未变，最终构建11个关键插件哈希再次核验。
+- 最终本地专项134项、tests全套255项通过。每个生产代码增量都完成3方独立review并收敛。
+- 本轮新发现并补修：删除显式参数后重启缺键、命名时区缓存传播窗口、默认LOGONLY的SQL分隔和池/副本locality不匹配。失败现场和测试脚本修正过程保留，没有计为成功样本。
+- 本轮只覆盖上述版本、OS和拓扑；30分钟轻量持续读写不能替代长周期容量测试。前述obshell缺失、强同步、OBAgent和内核指标问题仍不在本补丁范围。

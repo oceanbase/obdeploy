@@ -70,7 +70,7 @@ def reload(plugin_context, new_cluster_config, *args, **kwargs):
         InnerConfigItem('$_zone_idc'): 'idc',
         InnerConfigItem('$_zone_region'): 'region'
     }
-    not_paramters = ['production_mode', 'local_ip', 'obshell_port']
+    not_paramters = ['production_mode', 'local_ip', 'obshell_port', 'bootstrap_timeout']
     zone_parameters = ['zone_idc', 'zone_region']
     inner_keys = inner_config.keys()
     zones_config = {}
@@ -83,8 +83,10 @@ def reload(plugin_context, new_cluster_config, *args, **kwargs):
         change_conf[server] = {}
         stdio.verbose('get %s old configuration' % (server))
         config = cluster_config.get_server_conf_with_default(server)
+        explicit_config = cluster_config.get_server_conf(server)
         stdio.verbose('get %s new configuration' % (server))
         new_config = new_cluster_config.get_server_conf_with_default(server)
+        new_explicit_config = new_cluster_config.get_server_conf(server)
         stdio.verbose('get %s cluster address' % (server))
         cluster_server[server] = '%s:%s' % (ObserverIdentity.identity_ip(cluster_config, server), config['rpc_port'])
         stdio.verbose('compare configuration of %s' % (server))
@@ -108,7 +110,8 @@ def reload(plugin_context, new_cluster_config, *args, **kwargs):
                 continue
             if key == 'data_dir' and not config.get(key) and n_value =='%s/store' % config['home_path']:
                 continue
-            if key not in config or config[key] != n_value:
+            newly_explicit = key in new_explicit_config and key not in explicit_config
+            if key not in config or config[key] != n_value or newly_explicit:
                 if isinstance(key, InnerConfigItem) and key in inner_keys:
                     zone = config['zone']
                     if zone not in zones_config:

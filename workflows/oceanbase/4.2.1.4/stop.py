@@ -25,6 +25,6 @@ def stop(plugin_context, workflow, *args, **kwargs):
         workflow.add(const.STAGE_FIRST, 'connect', 'compaction')
 
     workflow.add(const.STAGE_FIRST, 'stop')
-    if component_name in [const.COMP_OB_STANDALONE, const.COMP_OB_CE]:
+    if component_name in const.COMPS_OBSHELL:
         workflow.add(const.STAGE_FIRST, 'obshell_stop')
     plugin_context.return_true()

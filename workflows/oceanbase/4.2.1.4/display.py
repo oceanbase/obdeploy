@@ -25,7 +25,7 @@ def display(plugin_context, workflow, *args, **kwargs):
     workflow.add(const.STAGE_SECOND, 'display')
     cluster_config = plugin_context.cluster_config
     component_name = cluster_config.name
-    if component_name in [const.COMP_OB_STANDALONE, const.COMP_OB_CE]:
+    if component_name in const.COMPS_OBSHELL:
         workflow.add(const.STAGE_SECOND, 'obshell_client')
         workflow.add_with_kwargs(const.STAGE_SECOND, {'skip_when_status_check_failed': True}, 'obshell_health_check', 'obshell_dashboard')
     plugin_context.return_true()

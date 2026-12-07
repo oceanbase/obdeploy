@@ -218,8 +218,7 @@ def start(plugin_context, multi_process_flag=False, start_env=None, *args, **kwa
         cmd += ' --progress-log={}'.format(os.path.join(log_dir, 'bootstrap.log'))
         environ_variable += ("export OCP_BOOTSTRAP_WITH_PROPERTY=%s;" % OCP_BOOTSTRAP_WITH_PROPERTY) if OCP_BOOTSTRAP_WITH_PROPERTY else ""
         real_cmd = environ_variable + cmd
-        start_log = os.path.join(log_dir, 'ocp-start.log')
-        execute_cmd = "cd {}; {} > {} 2>&1 &".format(home_path, real_cmd, start_log)
+        execute_cmd = "cd {}; {} > /dev/null 2>&1 &".format(home_path, real_cmd)
         if launch_user and launch_user != client.config.username:
             cmd_file = os.path.join(home_path, 'cmd.sh')
             client.write_file(execute_cmd, cmd_file)

@@ -13,6 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 from pymysql import err
+from const import COMP_OB_CE
 from _deploy import ObserverIdentity, ObserverIdentityError
 
 
@@ -32,6 +33,18 @@ def get_deployment_connections(plugin_context, relation_deploy_names=None, curso
         stdio.error(err.EC_INVALID_PARAMETER.format('not_connect_act', not_connect_act))
     deploy_name = plugin_context.cluster_config.deploy_name
     cmds = plugin_context.cmds
+    deferred_primary_sql_health = set()
+    primary_deploy_name = None
+    if (kwargs.get('defer_primary_sql_health') and
+            kwargs.get('option_mode') == 'failover_decouple_tenant' and
+            plugin_context.cluster_config.name == COMP_OB_CE and
+            len(cmds) > 2 and cmds[2] == 'failover'):
+        primary_dict = plugin_context.cluster_config.get_component_attr('primary_tenant') or {}
+        primary_info = primary_dict.get(getattr(plugin_context.options, 'tenant_name', ''), [])
+        if (len(primary_info) == 1 and len(primary_info[0]) == 2 and
+                primary_info[0][0] != deploy_name and primary_info[0][1] and
+                primary_info[0][0] in cluster_configs):
+            primary_deploy_name = primary_info[0][0]
     if kwargs.get('option_mode') == 'create_standby_tenant':
         relation_deploy_names = [cmds[1], cmds[0]]
     if deploy_name not in relation_deploy_names:
@@ -62,17 +75,46 @@ def get_deployment_connections(plugin_context, relation_deploy_names=None, curso
     plugin_manager = kwargs.get('plugin_manager')
     repository = kwargs.get('repository')
     connect_plugin = plugin_manager.get_best_py_script_plugin('connect', repository.name, repository.version)
+    bounded_cursors = []
     for deploy_name in relation_deploy_names:
         if not cursors.get(deploy_name):
             cluster_config = cluster_configs[deploy_name]
-            ret = call_plugin(connect_plugin, cluster_config, retry_times=retry_times)
+            connect_options = {}
+            if kwargs.get('option_mode') == 'failover_decouple_tenant':
+                connect_options['connection_timeouts'] = {
+                    'connect_timeout': 5, 'read_timeout': 5, 'write_timeout': 5}
+                connect_options['preserve_connection_timeouts'] = True
+            ret = call_plugin(connect_plugin, cluster_config, retry_times=retry_times, **connect_options)
+            if connect_options and ret.get_return('unverified_connection'):
+                stdio.error('%s database endpoint responded but its health could not be verified; refusing failover.' % deploy_name)
+                stdio.stop_loading('fail')
+                return plugin_context.return_false()
             if ret:
                 cursor = ret.get_return('cursor')
                 if cursor.execute('show databases', raise_exception=False, exc_level='info'):
                     # set stdio for cursor ,because call plugin to set stdio is None for no error occurs
                     cursor.stdio = stdio
                     cursors[deploy_name] = cursor
+                    if connect_options:
+                        bounded_cursors.append(cursor)
                     continue
+                if connect_options:
+                    if deploy_name == primary_deploy_name:
+                        # A minority OBServer can answer SELECT 1 while SYS
+                        # metadata needs the lost majority. The newer CE precheck
+                        # must still verify the SERVICE source tenant endpoints.
+                        try:
+                            cursor.close()
+                        except Exception:
+                            stdio.error('%s SQL connection cleanup failed; refusing failover.' % deploy_name)
+                            stdio.stop_loading('fail')
+                            return plugin_context.return_false()
+                        deferred_primary_sql_health.add(deploy_name)
+                        stdio.warn('%s SYS SQL health is unavailable; checking primary tenant endpoints before failover.' % deploy_name)
+                        continue
+                    stdio.error('%s database endpoint responded but its SQL health could not be verified; refusing failover.' % deploy_name)
+                    stdio.stop_loading('fail')
+                    return plugin_context.return_false()
                 stdio.verbose("{}'s observer connection unavailable.".format(deploy_name))  
             if not_connect_act == "ignore":
                 continue
@@ -97,6 +139,9 @@ def get_deployment_connections(plugin_context, relation_deploy_names=None, curso
             stdio.error(str(e))
             stdio.stop_loading('fail')
             return plugin_context.return_false()
+    for cursor in bounded_cursors:
+        cursor.reset_network_timeouts()
     stdio.stop_loading('succeed')
+    plugin_context.set_variable('deferred_primary_sql_health', deferred_primary_sql_health)
     plugin_context.set_variable('cursors', cursors)
     return plugin_context.return_true()

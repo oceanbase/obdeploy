@@ -273,11 +273,11 @@ EC_OBBINLOG_WITH_OCENABASE = OBDErrorCodeTemplate(4604, 'The Binlog service for 
 # oblogservice
 EC_OBLOGSERVICE_UNSUPPORTED_OB_TYPE = OBDErrorCodeTemplate(
     4710,
-    'oblogservice (logservice) is only supported with oceanbase.ai {min_version} or above, not with {comp}.',
+    'Logservice requires a matching oceanbase.ai / oceanbase.ai-ce / oceanseek {min_version} or above, not {comp}.',
 )
 EC_OBLOGSERVICE_OB_VERSION_TOO_LOW = OBDErrorCodeTemplate(
     4711,
-    'oblogservice (logservice) requires oceanbase.ai {min_version} or above, got {version}.',
+    'Logservice requires oceanbase.ai / oceanbase.ai-ce / oceanseek {min_version} or above, got {version}.',
 )
 EC_OBLOGSERVICE_INVALID_BOOTSTRAP_SERVER = OBDErrorCodeTemplate(
     4712,

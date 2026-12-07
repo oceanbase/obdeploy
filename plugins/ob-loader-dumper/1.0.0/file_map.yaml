@@ -1,0 +1,4 @@
+- src_path: ob-loader-dumper
+  target_path: ''
+  type: dir
+  require: openjdk-jre

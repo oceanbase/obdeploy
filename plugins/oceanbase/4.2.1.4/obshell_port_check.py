@@ -32,7 +32,7 @@ def obshell_port_check(plugin_context, upgrade_check=False, *args, **kwargs):
         ip = server.ip
         client = clients[server]
         server_config = cluster_config.get_server_conf_with_default(server)
-        ports = servers_port.get(ip, {})
+        ports = servers_port.setdefault(ip, {})
         home_path = server_config['home_path']
         obshell_pid_path = '%s/run/obshell.pid' % home_path
         obshell_pid = client.execute_command('cat %s' % obshell_pid_path).stdout.strip()
@@ -47,6 +47,10 @@ def obshell_port_check(plugin_context, upgrade_check=False, *args, **kwargs):
                     [err.SUG_PORT_CONFLICTS.format()]
                 )
                 continue
+            ports[port] = {
+                'server': server,
+                'key': 'obshell_port'
+            }
             if get_port_socket_inode(client, port):
                 critical(server, 'port', err.EC_CONFLICT_PORT.format(server=ip, port=port), [err.SUG_USE_OTHER_PORT.format()])
 

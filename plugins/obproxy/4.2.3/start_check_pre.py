@@ -15,6 +15,8 @@
 
 from __future__ import absolute_import, division, print_function
 
+import const
+
 import _errno as err
 
 
@@ -35,7 +37,7 @@ def start_check_pre(plugin_context, init_check_status=False, strict_check=False,
         if work_dir_check:
             check_status[server]['dir'] = err.CheckStatus()
 
-        for comp in ["oceanbase", "oceanbase-ce", "oceanbase.ai"]:
+        for comp in ["oceanbase", "oceanbase-ce"] + const.COMPS_OB_AI:
             if comp in cluster_config.depends:
                 check_status[server]['password'] = err.CheckStatus()
         check_status[server]['proxy_id'] = err.CheckStatus()

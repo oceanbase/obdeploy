@@ -39,7 +39,7 @@ from _deploy import DeployStatus, DeployConfigStatus, UserConfig
 from _errno import CheckStatus, FixEval
 from _repository import Repository
 from _plugin import PluginType
-from ssh import SshClient, SshConfig, LocalClient
+from ssh import SshClient, SshConfig
 from tool import Cursor
 from const import COMP_JRE, COMPS_OCP, COMP_OCP_SERVER_CE, COMP_OCP_SERVER, TELEMETRY_COMPONENT_OCP, COMPS_OB, COMP_OB_CE, COMP_OB
 from tool import COMMAND_ENV
@@ -1065,7 +1065,7 @@ class OcpHandler(BaseHandler):
         error = self.obd.stdio.get_error_buffer().read()
         data['error_messages'] = error
         COMMAND_ENV.set(ENV_TELEMETRY_REPORTER, TELEMETRY_COMPONENT_OCP, save=True)
-        LocalClient.execute_command_background("nohup obd telemetry post %s --data='%s' > /dev/null &" % (name, json.dumps(data)))
+        util.post_telemetry_background(name, data)
 
     def get_install_task_info(self, id, task_id):
         log.get_logger().info('get ocp install task info')
@@ -1250,7 +1250,7 @@ class OcpHandler(BaseHandler):
         error = self.obd.stdio.get_error_buffer().read()
         data['error_messages'] = error
         COMMAND_ENV.set(ENV_TELEMETRY_REPORTER, TELEMETRY_COMPONENT_OCP, save=True)
-        LocalClient.execute_command_background("nohup obd telemetry post %s --data='%s' > /dev/null &" % (name, json.dumps(data)))
+        util.post_telemetry_background(name, data)
 
     def get_reinstall_task_info(self, id, task_id):
         name = self.context['ocp_deployment_id'][id]

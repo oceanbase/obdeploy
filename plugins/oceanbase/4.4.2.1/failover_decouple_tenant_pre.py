@@ -210,6 +210,7 @@ def failover_decouple_tenant_pre(plugin_context, cursors={}, cluster_configs={},
     primary_tenant = primary_info[0][1] if primary_info else None
     mapped_primary = (primary_cluster, primary_tenant) if primary_cluster and primary_tenant else None
     primary_cursor = cursors.get(primary_cluster) if primary_cluster else None
+    deferred_primary_sql_health = primary_cluster in (plugin_context.get_variable('deferred_primary_sql_health') or set())
     primary_cluster_config = cluster_configs.get(primary_cluster) if primary_cluster else None
     relation_tenants = plugin_context.get_variable('relation_tenants') or []
 
@@ -218,6 +219,10 @@ def failover_decouple_tenant_pre(plugin_context, cursors={}, cluster_configs={},
         source_ret = standby_cursor.fetchone("SELECT TYPE FROM oceanbase.CDB_OB_LOG_RESTORE_SOURCE where TENANT_ID=%s", (standby_info_res['TENANT_ID'], ), raise_exception=False)
         if not source_ret:
             stdio.error("in {} tenant {} find log restore source is failed".format(standby_deploy_name, standby_tenant))
+            return
+        if deferred_primary_sql_health and source_ret['TYPE'] != SERVICE_MODE:
+            stdio.error('Primary SYS SQL health is unavailable for a non-SERVICE source; refusing failover.')
+            stdio.stop_loading('fail')
             return
         if source_ret['TYPE'] == SERVICE_MODE:
             res = standby_cursor.fetchone('select a.VALUE as `VALUE` from oceanbase.cdb_ob_log_restore_source as a, oceanbase.DBA_OB_TENANTS as b where a.TENANT_ID=b.TENANT_ID and b.TENANT_NAME = %s', (standby_tenant, ), raise_exception=False)
@@ -236,6 +241,11 @@ def failover_decouple_tenant_pre(plugin_context, cursors={}, cluster_configs={},
                     "Tenant {}:{} log restore source must contain USER and "
                     "IP_LIST/SERVICE.".format(
                         standby_deploy_name, standby_tenant))
+                stdio.stop_loading('fail')
+                return
+            if (deferred_primary_sql_health and
+                    ('@' not in user or user.split('@', 1)[1] != primary_tenant)):
+                stdio.error('SERVICE source does not match the mapped primary tenant; refusing failover.')
                 stdio.stop_loading('fail')
                 return
             
@@ -324,6 +334,10 @@ def failover_decouple_tenant_pre(plugin_context, cursors={}, cluster_configs={},
             allow_unverified_multi_endpoint = allow_unverified_primary_probe(
                 comp_name, mode, source_is_loopback,
                 primary_cursor, primary_ip_list)
+            if deferred_primary_sql_health and not allow_unverified_multi_endpoint:
+                stdio.error('Primary SYS SQL health could not be verified for this source; refusing failover.')
+                stdio.stop_loading('fail')
+                return
             unverified_primary_count = 0
 
             if source_is_loopback and primary_cursor:
@@ -356,9 +370,13 @@ def failover_decouple_tenant_pre(plugin_context, cursors={}, cluster_configs={},
                     return
                 stdio.verbose('connect primary tenant server: %s -P%s -u%s' % (ip, port, user))
                 def execute_probe():
+                    # Bound the deferred check, allowing the default OB SQL
+                    # timeout (4012) to arrive before the client read deadline.
+                    probe_timeouts = ({'connect_timeout': 5, 'read_timeout': 15,
+                                       'write_timeout': 5} if deferred_primary_sql_health else {})
                     direct_cursor = Cursor(
                         ip=ip, port=port, user=sql_user, tenant=tenant_name,
-                        password=password, mode=mode, stdio=stdio)
+                        password=password, mode=mode, stdio=stdio, **probe_timeouts)
                     try:
                         try:
                             return direct_cursor.execute(

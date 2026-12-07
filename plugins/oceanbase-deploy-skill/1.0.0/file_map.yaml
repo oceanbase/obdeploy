@@ -1,0 +1,3 @@
+- src_path: ./usr/share/oceanbase-skills/oceanbase-deploy
+  target_path: ''
+  type: dir

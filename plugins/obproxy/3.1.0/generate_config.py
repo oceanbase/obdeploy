@@ -15,6 +15,8 @@
 
 from __future__ import absolute_import, division, print_function
 
+import const
+
 from collections import defaultdict
 
 from tool import ConfigUtil
@@ -67,7 +69,7 @@ def generate_config(plugin_context, generate_config_mini=False, auto_depend=Fals
         resource[cluster_config.name]['memory'][server.ip] = cluster_config.get_global_conf_with_default()['proxy_mem_limited']
 
     if auto_depend:
-        for comp in ['oceanbase', 'oceanbase-ce', 'oceanbase.ai', 'ob-configserver']:
+        for comp in ['oceanbase', 'oceanbase-ce'] + const.COMPS_OB_AI + ['ob-configserver']:
             if comp in cluster_config.depends:
                 continue
             if comp in plugin_context.components:

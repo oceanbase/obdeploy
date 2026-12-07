@@ -30,9 +30,9 @@ def dump_standby_relation(plugin_context, create_tenant_options=[], relation_ten
     multi_options = create_tenant_options if create_tenant_options else [plugin_context.options]
     for options in multi_options:
         standby_tenant_name = get_option(options, 'tenant_name')
+        if not standby_tenant_name:
+            standby_tenant_name = primary_tenant
         if log_source_type == LOCATION_MODE:
-            if not standby_tenant_name:
-                standby_tenant_name = primary_tenant
             tenant_exists = plugin_context.get_variable(standby_tenant_name).get('tenant_exists')
             if not tenant_exists:
                 deploy_name_tenants = deepcopy(relation_tenants)

@@ -1,0 +1,70 @@
+商业版租户回归补充（2026-10-21）
+
+目标分支
+  codex/fix-commercial-compatibility-4.8
+  基线：10ad7c97689cf576328f8e984e61732e3e17e01b
+  不直接合入 dev_4.8.0；在商业版适配分支上继续集成。
+
+Dima
+  2026102100119954372
+  https://project.alipay.com/workItem?workItemId=2026102100119954372
+  2026102100119954617
+  https://project.alipay.com/workItem?workItemId=2026102100119954617
+
+一、强同步能力检查与部分完成提示（SERVICE）
+  数字版本 >= 4.4.2.1 不足以证明商业构建包含相应强同步功能。
+  create-standby --sync-mode availability/protection 在创建 standbyro、
+  unit/pool、备租户及关系之前，检查两端内核的强同步目录结构和可读性。
+  目录缺失时明确拒绝，不用 ALTER SYSTEM 探测能力，不静默降为 performance。
+  网络/权限/查询失败与目录缺失分别报告；两者均不能继续执行强同步 SQL。
+  performance 创建不要求强同步目录，保留原有异步建备流程。
+  set-sync-mode 三种模式均须具备对应 SQL 能力，不能向不支持的内核下发
+  MAXIMIZE PERFORMANCE 等语句。
+  如果备租户已经创建、后续强同步设置失败，明确提示部分完成、资源及关系
+  保留；要求先核对两端角色、保护模式、同步目的和回放，再修正原因并执行
+  set-sync-mode。不自动删除已有备租户，也不把失败后的租户称为强同步成功。
+  LOCATION 不在本次 Dima 的 SERVICE 复现及修复范围内。
+
+二、确定性建租户拒绝的资源清理
+  补充 1193（未知系统变量）、1210（非法 primary-zone 等参数）错误码。
+  清理前确认租户不存在，且本次新建的 pool 仍未分配；unit 只有在本次
+  新建且不再被任何 pool 引用时删除。
+  既有资源、已分配资源、共享 unit、查询失败及 DDL/连接超时均保留。
+  SQL 含敏感关键词时，异常文本继续脱敏，只保留独立数值 sql_errno，
+  避免丢失错误码导致上述清理失效。原始敏感错误文本不恢复。
+
+本地验证
+  python3 -m pytest -q tests/test_commercial_tenant_followups.py
+  python3 -m pytest -q tests
+  专项覆盖：MySQL/Oracle，1193/1210，普通/敏感 SQL 经真实 Cursor
+  包装层清理及同名重试；既有/占用/共享/未知资源保护；主备任一侧能力缺失；
+  能力查询失败；异步兼容；创建前 workflow 顺序；真实同步插件执行体的
+  成功、单侧失败、模式设置失败、校验超时；真实 PluginContext 返回协议。
+  测试中的数据库执行端为可控替身，不代表真实内核验收。
+
+同版本实机验收清单（待测试环境）
+  1. 记录 OBD 源码/构建版本及两端商业 OB 的完整版本、release 和 SHA256。
+     Dima 报告的 OBD 标签为 4.7.x，但 REVISION 是上述适配分支基线。
+  2. 在商业 OB 4.6.0.1 上只读核对 information_schema.COLUMNS 中
+     CDB_OB_SYNC_STANDBY_DEST 的 TENANT_ID/VALUE 及 DBA_OB_TENANTS
+     的 PROTECTION_MODE，并核对实际目录读取结果。目录结构只是当前
+     插件 SQL 能力的预检依据，不能把模拟测试当成内核能力验证。
+  3. 不支持的构建分别尝试 availability/protection 创建；应在任何账号、
+     租户、unit/pool、主备关系变更之前失败；两端对象与执行前一致。
+     同环境 performance 建备仍应成功，并验证数据实际回放。
+  4. 对已有正常 SERVICE 弱备，三种 set-sync-mode 在不支持的构建上
+     均应明确拒绝且保持原状态；另外选择已确认支持强同步的内核做正向
+     availability/protection/performance 切换，检查两端实际模式及回放。
+  5. MySQL/Oracle 各使用不存在的变量及 primary-zone 创建唯一测试租户。
+     拒绝后检查租户、pool、unit 均不存在；修正参数后同名重试成功。
+     再覆盖变量名/租户名含 password 的脱敏路径，核对结果及日志脱敏。
+  6. 已有池冲突、共享 unit、资源被占用及超时不确定场景不得删除保留对象。
+     仅清理本次明确授权的测试对象，不操作用户已有租户或测试同学的现场。
+
+能力参考（不能替代目标构建实测）
+  https://www.oceanbase.com/docs/common-oceanbase-database-cn-1000000005932839
+  该 4.4.2 文档说明从 BP1 开始支持 SYNC_STANDBY_DEST。
+
+状态边界
+  本补丁的本地回归和独立 review 不能替代商业 4.6.0.1 及支持强同步的
+  对照内核实测；没有新增内核强同步功能，也没有实现 LOCATION 强同步。

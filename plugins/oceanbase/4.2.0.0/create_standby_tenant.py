@@ -15,6 +15,8 @@
 
 from __future__ import absolute_import, division, print_function
 
+from tool import resolve_tenant_zones
+
 import os
 import time
 from collections import defaultdict
@@ -189,15 +191,13 @@ def create_standby_tenant(plugin_context, config_encrypted, cursor=None, create_
 
                 for row in res:
                     zone_obs_num[str(row['zone'])] = row['num']
-                if not zone_list:
-                    zone_list = zone_obs_num.keys()
-                if isinstance(zone_list, str):
-                    zones = zone_list.replace(';', ',').split(',')
-                else:
-                    zones = zone_list
+                try:
+                    zones, min_unit_num = resolve_tenant_zones(zone_obs_num, zone_list)
+                except ValueError as exc:
+                    error(str(exc))
+                    return plugin_context.return_false()
                 zone_list = "('%s')" % "','".join(zones)
 
-                min_unit_num = min(zone_obs_num.items(), key=lambda x: x[1])[1]
                 unit_num = get_option('unit_num', min_unit_num)
                 if unit_num > min_unit_num:
                     return error('resource pool unit num is bigger than zone server count')

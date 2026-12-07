@@ -17,8 +17,8 @@ from __future__ import absolute_import, division, print_function
 
 
 def drop_tenant(plugin_context, cursors, *args, **kwargs):
-    def error(*arg, **kwargs):
-        stdio.error(*arg, **kwargs)
+    def error(msg='Drop tenant failed; see the database error above', *arg, **kwargs):
+        stdio.error(msg, *arg, **kwargs)
         stdio.stop_loading('fail')
 
     stdio = plugin_context.stdio
@@ -48,33 +48,40 @@ def drop_tenant(plugin_context, cursors, *args, **kwargs):
 
     pool = None
     sql = "select * from oceanbase.DBA_OB_RESOURCE_POOLS where tenant_id = %d" % tenant['TENANT_ID']
-    pool = cursor.fetchone(sql)
-    if pool is False:
+    pools = cursor.fetchall(sql)
+    if pools is False:
         return
     sql = "drop tenant %s FORCE" % tenant_name
     res = cursor.execute(sql)
     if res is False:
         error()
         return
-    if not pool:
+    if not pools:
         error()
         return
-    sql = "drop resource pool %s" % pool['NAME']
-    res = cursor.execute(sql)
-    if res is False:
-        error()
-        return
+    for pool in pools:
+        sql = "drop resource pool %s" % pool['NAME']
+        res = cursor.execute(sql)
+        if res is False:
+            error()
+            return
 
-    sql = "select * from oceanbase.DBA_OB_UNIT_CONFIGS where unit_config_id = %d" % pool['UNIT_CONFIG_ID']
-    unit = cursor.fetchone(sql)
-    if not unit:
-        return
-    sql = "drop resource unit %s" % unit['NAME']
-    res = cursor.execute(sql)
-    if res is False:
-        error()
-        return
+    for unit_id in sorted(set(pool['UNIT_CONFIG_ID'] for pool in pools)):
+        used = cursor.fetchone('SELECT COUNT(*) AS num FROM oceanbase.DBA_OB_RESOURCE_POOLS WHERE UNIT_CONFIG_ID=%s', [unit_id])
+        if used is False or not used:
+            error('Failed to check whether resource unit %s is still in use' % unit_id)
+            return
+        if used['num']:
+            continue
+        sql = "select * from oceanbase.DBA_OB_UNIT_CONFIGS where unit_config_id = %d" % unit_id
+        unit = cursor.fetchone(sql)
+        if unit is False:
+            return
+        if unit:
+            sql = "drop resource unit %s" % unit['NAME']
+            if cursor.execute(sql) is False:
+                error()
+                return
 
     stdio.stop_loading('succeed')
     return plugin_context.return_true()
-    

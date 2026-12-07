@@ -51,6 +51,8 @@ COMP_OBCLIENT = "obclient"
 COMP_OCEANBASE_DIAGNOSTIC_TOOL = "oceanbase-diagnostic-tool"
 COMP_OBDIAG = "obdiag"
 COMP_JRE = 'openjdk-jre'
+TOOL_OMA = 'oma'
+TOOL_OB_LOADER_DUMPER = 'ob-loader-dumper'
 
 TPCC_PATH = "/usr/ob-benchmarksql/OB-BenchmarkSQL-5.0.jar"
 TPCH_PATH = "/usr/tpc-h-tools/tpc-h-tools/bin/dbgen"
@@ -67,8 +69,14 @@ COMP_OB = "oceanbase"
 COMP_OB_CE = "oceanbase-ce"
 COMP_OB_STANDALONE = "oceanbase-standalone"
 COMP_OB_AI = "oceanbase.ai"
+COMP_OB_AI_CE = "oceanbase.ai-ce"
+COMP_OCEANSEEK = "oceanseek"
+COMPS_OB_AI_CE = [COMP_OB_AI_CE, COMP_OCEANSEEK]
+COMPS_OB_AI = [COMP_OB_AI] + COMPS_OB_AI_CE
 COMP_OB_SEEKDB = 'seekdb'
-COMPS_OB = [COMP_OB, COMP_OB_CE, COMP_OB_STANDALONE, COMP_OB_AI]
+COMPS_OB = [COMP_OB, COMP_OB_CE, COMP_OB_STANDALONE] + COMPS_OB_AI
+# Editions whose RPM includes obshell and is managed by the obshell workflows.
+COMPS_OBSHELL = [COMP_OB_CE, COMP_OB_STANDALONE] + COMPS_OB_AI_CE
 # Standalone observer identity.  The management address remains the address in
 # ServerConfig.ip; only observer's self-registration address uses loopback.
 OB_STANDALONE_LOOPBACK_MIN_VERSION = '4.4.2.3'
@@ -99,10 +107,16 @@ COMP_OBLOGPROXY = 'oblogproxy'
 
 # oblogservice (OceanBase log service cluster)
 COMP_OBLOGSERVICE = 'oblogservice'
+COMP_OBLOGSERVICE_CE = 'oblogservice-ce'
+COMPS_OBLOGSERVICE = [COMP_OBLOGSERVICE, COMP_OBLOGSERVICE_CE]
+OBLOGSERVICE_OB_COMPATIBILITY = {
+    COMP_OBLOGSERVICE: (COMP_OB_AI,),
+    COMP_OBLOGSERVICE_CE: tuple(COMPS_OB_AI_CE),
+}
 # logservice integration requires oceanbase.ai >= this version
 OBLOGSERVICE_OB_MIN_VERSION = '4.6.0.1'
 # Components that may run multiple instances on the same host (different ports/paths).
-COMPS_MULTI_INSTANCE_ON_SAME_HOST = [COMP_OBLOGSERVICE]
+COMPS_MULTI_INSTANCE_ON_SAME_HOST = COMPS_OBLOGSERVICE[:]
 
 # obbinlog
 COMP_OBBINLOG_CE = 'obbinlog-ce'
@@ -150,6 +164,8 @@ RSA_KEY_SIZE = 512
 TOOL_TPCH = 'obtpch'
 TOOL_TPCC = 'obtpcc'
 TOOL_SYSBENCH = 'ob-sysbench'
+TOOL_SKILL = 'skill'
+COMP_OCEANBASE_DEPLOY_SKILL = 'oceanbase-deploy-skill'
 TEST_TOOLS = {
     TOOL_TPCH: 'tpch',
     TOOL_TPCC: 'tpcc',

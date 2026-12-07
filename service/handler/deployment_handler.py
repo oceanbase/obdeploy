@@ -629,7 +629,7 @@ class DeploymentHandler(BaseHandler):
         error = self.obd.stdio.get_error_buffer().read()
         data['error_messages'] = error
         COMMAND_ENV.set(ENV_TELEMETRY_REPORTER, TELEMETRY_COMPONENT_OB, save=True)
-        LocalClient.execute_command_background("nohup obd telemetry post %s --data='%s' > /dev/null &" % (name, json.dumps(data)))
+        util.post_telemetry_background(name, data)
         self.obd.set_deploy(None)
         
     @serial("start")
@@ -661,7 +661,7 @@ class DeploymentHandler(BaseHandler):
             comp_data[component] = _.get_variable('run_result')
         error = self.obd.stdio.get_error_buffer().read()
         data['error_messages'] = error
-        LocalClient.execute_command_background("nohup obd telemetry post %s --data='%s' > /dev/null &" % (name, json.dumps(data)))
+        util.post_telemetry_background(name, data)
 
     def get_start_task_info(self, name):
         return self.get_task_info_log_by_type(name, "start")
@@ -698,7 +698,7 @@ class DeploymentHandler(BaseHandler):
             comp_data[component] = _.get_variable('run_result')
         error = self.obd.stdio.get_error_buffer().read()
         data['error_messages'] = error
-        LocalClient.execute_command_background("nohup obd telemetry post %s --data='%s' > /dev/null &" % (name, json.dumps(data)))
+        util.post_telemetry_background(name, data)
 
     def get_task_info_log_by_type(self, name, task_type):
         task_info = task.get_task_manager().get_task_info(name, task_type=task_type)

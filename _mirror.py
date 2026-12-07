@@ -355,6 +355,7 @@ class RemoteMirrorRepository(MirrorRepository):
                         self._db[info.md5] = info
                 self._dump_db_cache()
             except:
+                self._db = None
                 FileUtil.rm(file_path, stdio=self.stdio)
                 self.stdio and self.stdio.critical('failed to parse file %s, please retry later.' % file_path)
                 return []
@@ -691,7 +692,8 @@ class LocalMirrorRepository(MirrorRepository):
 
     MIRROR_TYPE = MirrorRepositoryType.LOCAL
     _DB_FILE = '.db'
-    __VERSION__ = Version("1.0")
+    # Re-read installed sizes cached by rpmfile's old signed-int32 decoder.
+    __VERSION__ = Version("1.1")
 
     def __init__(self, mirror_path, stdio=None):
         super(LocalMirrorRepository, self).__init__(mirror_path, stdio=stdio)
@@ -723,7 +725,11 @@ class LocalMirrorRepository(MirrorRepository):
             if not path or not os.path.exists(path):
                 continue
             if need_flush:
-                data = Package(path)
+                try:
+                    data = Package(path)
+                except Exception:
+                    self.stdio.exception('Failed to refresh RPM metadata: %s' % path)
+                    continue
             self.db[key] = data
         if need_flush:
             self._dump_db()
@@ -1069,14 +1075,23 @@ class MirrorRepositoryManager(Manager):
         return mirrors
 
     def get_exact_pkg(self, **pattern):
+        require_checked = pattern.pop('require_checked', False)
         only_info = 'only_info' in pattern and pattern['only_info']
         mirrors = self.get_mirrors()
         info = [None, None]
+        checked = False
         for mirror in mirrors:
             new_one = mirror.get_exact_pkg_info(**pattern)
+            # An empty local cache cannot establish whether an update exists.
+            # Remote db is a dict (including {}) only after metadata was loaded;
+            # failed metadata reads return [] and leave _db unset.
+            if require_checked and mirror.mirror_type == MirrorRepositoryType.REMOTE:
+                checked = checked or isinstance(mirror._db, dict)
             self.stdio.verbose('%s found pkg: %s' % (mirror, new_one))
             if new_one and new_one > info[0]:
                 info = [new_one, mirror]
+        if require_checked and info[0] is None and not checked:
+            raise RuntimeError('no mirror update check succeeded (no local candidate or readable remote metadata)')
         return info[0] if info[0] is None or only_info else info[1].get_rpm_pkg_by_info(info[0])
 
     def get_best_pkg(self, **pattern):
@@ -1246,4 +1261,3 @@ class MirrorRepositoryManager(Manager):
             if not FileUtil.rm(pkg.path, self.stdio):
                 return False
         return True
-

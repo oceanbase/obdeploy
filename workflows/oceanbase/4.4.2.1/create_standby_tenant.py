@@ -28,7 +28,9 @@ def create_standby_tenant(plugin_context, workflow, *args, **kwargs):
 
     workflow.add_with_kwargs(const.STAGE_SECOND, {'option_mode': 'create_standby_tenant'}, 'get_relation_tenants', 'get_deployment_connections')
     if getattr(options, 'type') == const.SERVICE_MODE:
-        workflow.add(const.STAGE_THIRD, 'create_standby_tenant_pre', 'set_tenant_sync_mode_pre', 'create_standby_tenant')
+        # Capability checks must precede even the standbyro account/grant writes
+        # performed by create_standby_tenant_pre.
+        workflow.add(const.STAGE_THIRD, 'set_tenant_sync_mode_pre', 'create_standby_tenant_pre', 'create_standby_tenant')
         workflow.add(const.STAGE_THIRD, 'dump_standby_relation', 'set_tenant_sync_mode')
     else:
         workflow.add(const.STAGE_THIRD, 'obshell_client', 'obshell_health_check')

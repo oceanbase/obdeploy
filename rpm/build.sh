@@ -57,7 +57,29 @@ function pacakge_executer27()
     mkdir -p ./executer27/{site-packages,bin}
     cd executer27
     pip install -r ../../executer27-requirements.txt --target=./site-packages -i http://mirrors.aliyun.com/pypi/simple/ --trusted-host mirrors.aliyun.com || exit 1
-    pyinstaller -F ../../executer27.py
+    # Backport PyInstaller #5547: skip non-library lines in ldconfig output.
+    "$python_bin" - <<'PY' || exit 1
+import inspect
+import os
+import PyInstaller
+
+if PyInstaller.__version__ == '3.6':
+    from PyInstaller.depend import utils
+    path = inspect.getsourcefile(utils)
+    old = '        m = pattern.match(line)\n        path = m.groups()[-1]\n'
+    new = old.replace('        path =', '        if m is None:\n            continue\n        path =')
+    with open(path) as source_file:
+        source = source_file.read()
+    if new not in source:
+        if source.count(old) != 1:
+            raise SystemExit('Unsupported PyInstaller 3.6 ldconfig parser')
+        with open(path, 'w') as source_file:
+            source_file.write(source.replace(old, new))
+    for suffix in ('c', 'o'):
+        if os.path.exists(path + suffix):
+            os.unlink(path + suffix)
+PY
+    pyinstaller -F ../../executer27.py || exit 1
     if [ -e dist/executer27 ]; then
         cp dist/executer27 ./bin/executer
         rm -fr build dist executer27.spec
@@ -77,7 +99,7 @@ function pacakge_obd()
     pip install -r ../requirements3.txt
     rm -fr rpmbuild
     mkdir -p rpmbuild/{BUILD,RPMS,SOURCES,SPECS,SRPMS}
-    rpmbuild --define "_topdir $DIR/rpmbuild" -bb ob-deploy.spec
+    rpmbuild --define "_topdir $DIR/rpmbuild" -bb ob-deploy.spec || exit 1
     rpms=`find rpmbuild/RPMS/ -name ob-deploy-\*` || exit 1
     for rpm in ${rpms[@]}; do
         cp $rpm ./
@@ -151,6 +173,8 @@ function build()
     rm -f obd.py obd.spec
     cp -r plugins $BUILD_DIR/plugins
     cp -r config_parser $BUILD_DIR/config_parser
+    cp -r workflows $BUILD_DIR/workflows
+    cp -r optimize $BUILD_DIR/optimize
     rm -fr $BUILD_DIR/config_parser/oceanbase-ce
     rm -fr /usr/obd /usr/bin/obd
     cp ./dist/obd /usr/bin/obd 
@@ -158,6 +182,7 @@ function build()
     rm -fr dist
     cd $BUILD_DIR/plugins && \cp -rf oceanbase/* oceanbase-ce/ && \cp -rf $SRC_DIR/plugins/oceanbase-ce/* oceanbase-ce/ && \cp -rf oceanbase/* oceanbase-standalone/ && \cp -rf $SRC_DIR/plugins/oceanbase-standalone/* oceanbase-standalone/ && mkdir -p oceanbase.ai && \cp -rf oceanbase/* oceanbase.ai/ && { [ ! -d $SRC_DIR/plugins/oceanbase.ai ] || \cp -rf $SRC_DIR/plugins/oceanbase.ai/* oceanbase.ai/; } && \cp -rf ocp-server/* ocp-server-ce/ && \cp -rf $SRC_DIR/plugins/ocp-server-ce/* ocp-server-ce/ && cp -rf obproxy/3.1.0 obproxy-ce/ && cp -rf $DIR/plugins/obproxy-ce/* obproxy-ce/ && \cp -rf oms/* oms-ce/ && \cp -rf $SRC_DIR/plugins/oms-ce/* oms-ce/
     cd $BUILD_DIR/config_parser && ln -s oceanbase oceanbase-ce && ln -s oceanbase oceanbase.ai
+    sh "$DIR/lakehouse-ce-aliases.sh" "$BUILD_DIR" || exit 1
     mv $BUILD_DIR /usr/obd
     chmod +x /usr/bin/obd
     chmod -R 755 /usr/obd/*

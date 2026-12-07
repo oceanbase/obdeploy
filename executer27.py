@@ -20,6 +20,9 @@ import time
 import logging
 import getopt
 import json
+# External upgrade scripts load Connector outside PyInstaller's import graph.
+import hmac
+import uuid
 import string
 import random
 import datetime

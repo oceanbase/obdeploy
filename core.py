@@ -38,15 +38,17 @@ from _plugin import PluginManager, PluginType, InstallPlugin, PluginContextNames
 from _deploy import DeployManager, DeployStatus, DeployConfig, DeployConfigStatus, Deploy, ClusterStatus, InnerConfig, \
     ObserverIdentity, ObserverIdentityError
 from _change_ip import ChangeIpError, DeploymentAddressChanger
+from _readiness import check_cluster_readiness
 from _workflow import WorkflowManager, Workflows, SubWorkflowTemplate, SubWorkflows
 from _tool import ToolManager
+from _skill import SkillInstaller
 from _repository import RepositoryManager, LocalPackage, Repository, RepositoryVO
 import _errno as err
 from _lock import LockManager, LockMode
 from _optimize import OptimizeManager
 from _environ import ENV_REPO_INSTALL_MODE, ENV_BASE_DIR
 from _types import Capacity, effective_memory_total
-from const import COMP_OCEANBASE_DIAGNOSTIC_TOOL, COMP_OBCLIENT, PKG_RPM_FILE, TEST_TOOLS, COMPS_OB, COMPS_OB_AND_SEEKDB, COMPS_ODP, PKG_REPO_FILE, TOOL_TPCC, TOOL_TPCH, TOOL_SYSBENCH, COMP_OB_STANDALONE, TPCC_PATH, TPCH_PATH, COMP_JRE, LOCATION_MODE, SERVICE_MODE, COMP_OB_SEEKDB, COMP_OBLOGSERVICE, COMP_OB_AI
+from const import COMP_OCEANBASE_DIAGNOSTIC_TOOL, COMP_OBCLIENT, PKG_RPM_FILE, TEST_TOOLS, COMPS_OB, COMPS_OB_AND_SEEKDB, COMPS_ODP, PKG_REPO_FILE, TOOL_TPCC, TOOL_TPCH, TOOL_SYSBENCH, TOOL_SKILL, COMP_OB_STANDALONE, TPCC_PATH, TPCH_PATH, COMP_JRE, LOCATION_MODE, SERVICE_MODE, COMP_OB_SEEKDB, COMP_OBLOGSERVICE, COMP_OB_AI
 from ssh import LocalClient
 
 
@@ -54,6 +56,14 @@ def _seekdb_automatic_memory_budget(total_memory):
     """Mirror SeekDB 1.4's effective budget for memory_budget=0M."""
     minimum = 1 << 30
     return max(minimum, min(int(total_memory * 80 / 100), total_memory - minimum))
+
+
+def _resolve_obproxy_root_password(old_root, new_root, proxy_password, proxy_password_is_null=False):
+    # Missing/null dependent credentials inherit the database password.
+    # An explicitly configured empty string still requests an empty password.
+    if proxy_password_is_null or proxy_password is None or old_root != new_root:
+        return new_root
+    return proxy_password
 
 
 class ObdHome(object):
@@ -471,7 +481,8 @@ class ObdHome(object):
         return param_check_status, check_pass
 
     def _validate_oblogservice_oceanbase_combo(self, deploy_config, repositories):
-        if COMP_OBLOGSERVICE not in deploy_config.components:
+        logservices = [name for name in const.COMPS_OBLOGSERVICE if name in deploy_config.components]
+        if not logservices:
             return True
         ob_components = [name for name in deploy_config.components if name in const.COMPS_OB]
         if not ob_components:
@@ -479,7 +490,7 @@ class ObdHome(object):
         min_version = Version(const.OBLOGSERVICE_OB_MIN_VERSION)
         repo_map = {repository.name: repository for repository in (repositories or [])}
         for comp_name in ob_components:
-            if comp_name != COMP_OB_AI:
+            if any(comp_name not in const.OBLOGSERVICE_OB_COMPATIBILITY[name] for name in logservices):
                 self._call_stdio(
                     'error',
                     err.EC_OBLOGSERVICE_UNSUPPORTED_OB_TYPE.format(
@@ -1164,10 +1175,14 @@ class ObdHome(object):
                                             config_map[key]):
                                         if self.enable_encrypt:
                                             deploy_config.disable_encrypt_dump()
-                                        if old_ob_config.get(config_map[key]) != new_ob_config.get(config_map[key]):
-                                            new_cluster_config.update_global_conf(key, new_ob_config.get(config_map[key]))
-                                        else:
-                                            deploy_config.components[comp].update_global_conf(config_map[key], new_cluster_config.get_global_conf().get(key))
+                                        password = _resolve_obproxy_root_password(
+                                            old_ob_config.get(config_map[key]),
+                                            new_ob_config.get(config_map[key]),
+                                            new_cluster_config.get_global_conf().get(key),
+                                            proxy_password_is_null=new_cluster_config.get_untyped_global_conf().get(key) is None)
+                                        new_cluster_config.update_global_conf(key, password)
+                                        if password != new_ob_config.get(config_map[key]):
+                                            deploy_config.components[comp].update_global_conf(config_map[key], password)
                     if old_cluster_config == new_cluster_config:
                         continue
                     if config_status == DeployConfigStatus.UNCHNAGE:
@@ -1873,8 +1888,8 @@ class ObdHome(object):
             return False
 
         deploy_config = deploy.deploy_config
-        if const.COMP_OB_CE not in deploy_config.components and const.COMP_OB not in deploy_config.components and const.COMP_OB_STANDALONE not in deploy_config.components and const.COMP_OB_AI not in deploy_config.components:
-            self._call_stdio("error", "no oceanbase-ce, oceanbase, oceanbase-standalone or oceanbase.ai in deployment %s" % name)
+        if not any(component in deploy_config.components for component in const.COMPS_OB):
+            self._call_stdio("error", "no OceanBase component in deployment %s" % name)
             return False
 
         repositories = self.load_local_repositories(deploy_info)
@@ -1894,6 +1909,10 @@ class ObdHome(object):
             cluster_config = deploy_config.components[const.COMP_OB_CE]
         elif const.COMP_OB_AI in deploy_config.components:
             cluster_config = deploy_config.components[const.COMP_OB_AI]
+        elif const.COMP_OCEANSEEK in deploy_config.components:
+            cluster_config = deploy_config.components[const.COMP_OCEANSEEK]
+        elif const.COMP_OB_AI_CE in deploy_config.components:
+            cluster_config = deploy_config.components[const.COMP_OB_AI_CE]
         # search and get all related plugins using a mock ocp repository
         self._call_stdio('verbose', 'get plugins by mocking an ocp repository.')
         if const.COMP_OCP_SERVER in deploy_config.components:
@@ -2948,6 +2967,8 @@ class ObdHome(object):
             if DeployStatus.STATUS_RUNNING == deploy_info.status:
                 cluster_status = self.cluster_status_check(repositories, component_status)
                 if cluster_status == 1:
+                    if not check_cluster_readiness(deploy_config, repositories, self.options, self.stdio):
+                        return False
                     self._call_stdio('print', 'Deploy "%s" is running' % name)
                     return True
 
@@ -2989,6 +3010,8 @@ class ObdHome(object):
                     start_args[comp] = kwargs
         start_workflows = self.get_workflows('start', **{'new_clients': ssh_clients})
         if not self.run_workflow(start_workflows, sorted_components=components, **start_args):
+            return False
+        if not check_cluster_readiness(deploy_config, repositories, self.options, self.stdio):
             return False
         display_encrypt_password = None
         if self.enable_encrypt:
@@ -3647,6 +3670,8 @@ class ObdHome(object):
                         self._call_stdio('stop_loading', 'succeed')
             return False
 
+        if not check_cluster_readiness(new_deploy_config or deploy_config, repositories, self.options, self.stdio):
+            return False
         if len(target_restart_components) != len(repositories) or servers:
             self._call_stdio('print', "succeed")
             return True
@@ -4812,7 +4837,7 @@ class ObdHome(object):
                     self._call_stdio('error', 'Specify the components you want to upgrade.')
                     return False
 
-            if component == COMP_OBLOGSERVICE:
+            if component in const.COMPS_OBLOGSERVICE:
                 self._call_stdio('error', err.EC_OBLOGSERVICE_UPGRADE_NOT_SUPPORTED)
                 return False
 
@@ -5026,7 +5051,7 @@ class ObdHome(object):
             deploy.start_upgrade(component, **upgrade_ctx)
         else:
             component = deploy.upgrading_component
-            if component == COMP_OBLOGSERVICE:
+            if component in const.COMPS_OBLOGSERVICE:
                 self._call_stdio('error', err.EC_OBLOGSERVICE_UPGRADE_NOT_SUPPORTED)
                 return False
             upgrade_ctx = deploy.upgrade_ctx
@@ -6543,11 +6568,22 @@ class ObdHome(object):
 
     def print_tools(self, tools, title):
         if tools:
-            self._call_stdio('print_list', tools, 
-                ['Name', 'Arch', 'Version', 'Install Path', 'Install Size'], 
-                lambda x: [x.name, x.config.arch, x.config.version, x.config.path, Capacity(x.config.size, 2).value], 
-                title=title,
-            )
+            if any(tool.name == TOOL_SKILL for tool in tools):
+                self._call_stdio('print_list', tools,
+                    ['Name', 'Arch', 'Version', 'Release', 'Source', 'Source Ref', 'Agents', 'Scope',
+                     'Install Paths', 'Checksum', 'Install Size'],
+                    lambda x: [x.name, x.config.arch, x.config.version, x.config.release,
+                               x.config.source, x.config.source_ref, ','.join(x.config.agents), x.config.scope,
+                               ','.join(x.config.paths), x.config.hash,
+                               Capacity(x.config.size or 0, 2).value],
+                    title=title,
+                )
+            else:
+                self._call_stdio('print_list', tools,
+                    ['Name', 'Arch', 'Version', 'Install Path', 'Install Size'],
+                    lambda x: [x.name, x.config.arch, x.config.version, x.config.path, Capacity(x.config.size, 2).value],
+                    title=title,
+                )
         else:
             self._call_stdio('print', 'No tools have been installed')
     
@@ -6574,21 +6610,33 @@ class ObdHome(object):
                 requirement_map = requirement_map)
         if not ret.get_return('checked'):
             for requirement in ret.get_return('requirements'):
-                if not self.install_requirement(requirement.name, requirement.version, os.path.join(install_path, 'lib')):
+                private_jre = self.tool_manager.is_versioned_tool(tool_name) and requirement.name == COMP_JRE
+                requirement_path = os.path.join(install_path, 'lib', 'jre') if private_jre else os.path.join(install_path, 'lib')
+                version_range = {}
+                if private_jre:
+                    version_range = dict(min_version=requirement.min_version, max_version=requirement.max_version)
+                if not self.install_requirement(requirement.name, requirement.version, requirement_path, copy_tree=private_jre, **version_range):
                     self._call_stdio('error', 'Install the requirement %s failed' % requirement.name)
                     return False
         return True
     
-    def install_requirement(self, tool_name, version, install_path):
-        pkg = self.mirror_manager.get_best_pkg(name=tool_name, version=version)
+    def install_requirement(self, tool_name, version, install_path, copy_tree=False, min_version=None, max_version=None):
+        version_range = {}
+        if min_version is not None:
+            version_range['min_version'] = min_version
+        if max_version is not None:
+            version_range['max_version'] = max_version
+        pkg = self.mirror_manager.get_best_pkg(name=tool_name, version=version, **version_range)
         if not pkg:
             package_info = '%s-%s' % (tool_name, version) if version else tool_name
-            self._call_stdio('critical', 'No such package: %s' % package_info)
+            if version_range:
+                package_info += ' (version >= %s, < %s)' % (min_version or 'any', max_version or 'any')
+            self._call_stdio('error', 'No such package: %s' % package_info)
             return False
         
         plugin = self.plugin_manager.get_best_plugin(PluginType.INSTALL, tool_name, pkg.version)
         if not plugin:
-            self._call_stdio('critical', 'Not support requirement %s of version %s' % (tool_name, pkg.version))
+            self._call_stdio('error', 'Not support requirement %s of version %s' % (tool_name, pkg.version))
             return False
         
         repository = self.repository_manager.create_instance_repository(pkg.name, pkg.version, pkg.md5)
@@ -6600,7 +6648,7 @@ class ObdHome(object):
         self._call_stdio('stop_loading', 'succeed')
         
         self._call_stdio('start_loading', 'install requirement')
-        if not self.tool_manager.install_requirement(repository, install_path):
+        if not self.tool_manager.install_requirement(repository, install_path, copy_tree=copy_tree):
             return False
         self._call_stdio('stop_loading', 'succeed')
         
@@ -6608,7 +6656,7 @@ class ObdHome(object):
         requirement_map = plugin.requirement_map(pkg)
         if file_map and requirement_map:
             if not self.check_requirement(tool_name, repository, pkg, file_map, requirement_map, install_path):
-                self._call_stdio('critical', 'Check the requirement of tool %s failed' % tool_name)
+                self._call_stdio('error', 'Check the requirement of tool %s failed' % tool_name)
                 return False
         return True
         
@@ -6646,20 +6694,48 @@ class ObdHome(object):
             return False
         self._call_stdio('stop_loading', 'succeed')
         
-        self._call_stdio('start_loading', 'install tool')
-        if not self.tool_manager.install_tool(tool, repository, install_path):
-            self.tool_manager.remove_tool_config(tool_name)
-            return False
-        self._call_stdio('stop_loading', 'succeed')
-        
         file_map = plugin.file_map(pkg)
         requirement_map = plugin.requirement_map(pkg)
-        if file_map and requirement_map:
-            if not self.check_requirement(tool_name, repository, pkg, file_map, requirement_map, install_path):
-                self._call_stdio('critical', 'Check the requirement of tool %s failed' % tool_name)
+        version_path = None
+        if self.tool_manager.is_versioned_tool(tool_name):
+            if not self.tool_manager.check_versioned_tool_host(tool_name, install_path, force=force):
                 self.tool_manager.remove_tool_config(tool_name)
                 return False
-        if not tool.save_config(pkg.version, repository.hash, install_path):
+            self._call_stdio('start_loading', 'stage tool')
+            version_path = self.tool_manager.stage_versioned_tool(tool, repository, install_path)
+            if not version_path:
+                self.tool_manager.remove_tool_config(tool_name)
+                return False
+            self._call_stdio('stop_loading', 'succeed')
+            requirement_path = version_path
+        else:
+            self._call_stdio('start_loading', 'install tool')
+            if not self.tool_manager.install_tool(tool, repository, install_path):
+                self.tool_manager.remove_tool_config(tool_name)
+                return False
+            self._call_stdio('stop_loading', 'succeed')
+            requirement_path = install_path
+
+        if file_map and requirement_map:
+            if not self.check_requirement(tool_name, repository, pkg, file_map, requirement_map, requirement_path):
+                self._call_stdio('error', 'Check the requirement of tool %s failed' % tool_name)
+                if version_path:
+                    self.tool_manager.discard_versioned_tool(version_path)
+                self.tool_manager.remove_tool_config(tool_name)
+                return False
+        if version_path and not self.tool_manager.validate_versioned_tool(tool_name, version_path):
+            self.tool_manager.discard_versioned_tool(version_path)
+            self.tool_manager.remove_tool_config(tool_name)
+            return False
+        save_config = lambda: tool.save_config(
+            pkg.version, repository.hash, install_path, release=pkg.release)
+        if version_path:
+            if not self.tool_manager.activate_versioned_tool(
+                    tool, install_path, version_path, save_config=save_config):
+                self.tool_manager.discard_versioned_tool(version_path)
+                self.tool_manager.remove_tool_config(tool_name)
+                return False
+        elif not save_config():
             self._call_stdio('error', 'Failed to save tool config to %s' % tool.config_path)
             self.tool_manager.remove_tool_config(tool_name)
             return False
@@ -6679,7 +6755,12 @@ class ObdHome(object):
         if self.tool_manager.is_tool_install(tool_name):
             tool_install_flag = getattr(self.options, 'tool_install_flag', False)
             if tool_install_flag:
-                err_msg = f"The {tool_name} is already installed. If you wish to install a different version, please uninstall the existing one using 'obd tool uninstall {tool_name}'"
+                if tool_name == TOOL_SKILL:
+                    err_msg = "The skill is already installed. Use 'obd tool update skill' to check for an update."
+                elif self.tool_manager.is_versioned_tool(tool_name):
+                    err_msg = f"The {tool_name} is already installed. To update it, use 'obd tool update {tool_name}'."
+                else:
+                    err_msg = f"The {tool_name} is already installed. If you wish to install a different version, please uninstall the existing one using 'obd tool uninstall {tool_name}'"
                 self._call_stdio('error',err_msg)
                 return False
             err_msg = f"The {tool_name} is already installed.'"
@@ -6688,6 +6769,8 @@ class ObdHome(object):
         
         if not version:
             version = getattr(self.options, 'version', None)
+        if tool_name == TOOL_SKILL:
+            return SkillInstaller(self).install(version)
         if not install_prefix:
             install_prefix = self.options.prefix \
                 if getattr(self.options, 'prefix', None) is not None else os.getenv('HOME')
@@ -6719,6 +6802,7 @@ class ObdHome(object):
         self._call_stdio('verbose', 'Try to uninstall %s', tool_name)
         self._global_ex_lock()
         force = self.options.force if getattr(self.options, 'force', None) is not None else False
+        purge_data = getattr(self.options, 'purge_data', False)
         
         if not self.tool_manager.is_belong_tool(tool_name):
             self._call_stdio('error', 'The tool %s is not supported' % tool_name)
@@ -6732,9 +6816,18 @@ class ObdHome(object):
             return False
         
         self.print_tools([tool], 'Uninstall Tool')
+        if purge_data and self.tool_manager.is_versioned_tool(tool_name):
+            self._call_stdio('print', 'Program directory to be deleted: %s', tool.config.path)
+            self._call_stdio('print', 'Data directory to be deleted: %s',
+                             self.tool_manager.get_tool_data_path(tool_name))
+            self._call_stdio('warn', 'All data and user configuration in these directories will be deleted.')
         if not self._call_stdio('confirm', 'Uninstall tool %s\nIs this ok ' % tool_name):
             return False
-        if not self.tool_manager.uninstall_tool(tool):
+        if tool_name == TOOL_SKILL:
+            uninstall_success = SkillInstaller(self).uninstall()
+        else:
+            uninstall_success = self.tool_manager.uninstall_tool(tool, purge_data=purge_data)
+        if not uninstall_success:
             self._call_stdio('error', 'Uninstall the tool %s failed' % tool_name)
             return False
 
@@ -6750,7 +6843,8 @@ class ObdHome(object):
             else:
                 self.tool_manager.remove_path_from_bash_profile('/'.join([tool.config.path, 'bin']))
 
-        self.tool_manager.remove_tool_config(tool_name)
+        if tool_name != TOOL_SKILL:
+            self.tool_manager.remove_tool_config(tool_name)
         self._call_stdio('print', 'Uninstall tool %s completely' % tool_name)
         return True
 
@@ -6781,22 +6875,46 @@ class ObdHome(object):
             return False
         self._call_stdio('stop_loading', 'succeed')
         
-        self._call_stdio('start_loading', 'install tool')
-        if not self.tool_manager.update_tool(tool, repository, install_path):
-            self.tool_manager.remove_tool_config(tool.name)
-            return False
-        self._call_stdio('stop_loading', 'succeed')
-        
         file_map = plugin.file_map(pkg)
         requirement_map = plugin.requirement_map(pkg)
-        if file_map and requirement_map:
-            if not self.check_requirement(tool.name, repository, pkg, file_map, requirement_map, install_path):
-                self._call_stdio('critical', 'Check the requirement of tool %s failed' % tool.name)
+        version_path = None
+        if self.tool_manager.is_versioned_tool(tool.name):
+            if not self.tool_manager.check_versioned_tool_host(tool.name, install_path, force=force):
                 return False
-        if not tool.save_config(pkg.version, repository.hash, install_path):
+            self._call_stdio('start_loading', 'stage tool')
+            version_path = self.tool_manager.stage_versioned_tool(tool, repository, install_path)
+            if not version_path:
+                return False
+            self._call_stdio('stop_loading', 'succeed')
+            requirement_path = version_path
+        else:
+            self._call_stdio('start_loading', 'install tool')
+            if not self.tool_manager.update_tool(tool, repository, install_path):
+                self.tool_manager.remove_tool_config(tool.name)
+                return False
+            self._call_stdio('stop_loading', 'succeed')
+            requirement_path = install_path
+
+        if file_map and requirement_map:
+            if not self.check_requirement(tool.name, repository, pkg, file_map, requirement_map, requirement_path):
+                self._call_stdio('error', 'Check the requirement of tool %s failed' % tool.name)
+                if version_path:
+                    self.tool_manager.discard_versioned_tool(version_path)
+                return False
+        if version_path and not self.tool_manager.validate_versioned_tool(tool.name, version_path):
+            self.tool_manager.discard_versioned_tool(version_path)
+            return False
+        save_config = lambda: tool.save_config(
+            pkg.version, repository.hash, install_path, release=pkg.release)
+        if version_path:
+            if not self.tool_manager.activate_versioned_tool(
+                    tool, install_path, version_path, save_config=save_config):
+                self.tool_manager.discard_versioned_tool(version_path)
+                return False
+        elif not save_config():
             self._call_stdio('error', 'Failed to save tool config to %s' % tool.config_path)
             return False
-        
+
         self.print_tools([tool], 'Updated tool')
         self._call_stdio('print', 'Update tool %s completely.', tool.name)
         return True
@@ -6817,6 +6935,8 @@ class ObdHome(object):
             return False
         if not version:
             version = getattr(self.options, 'version', None)
+        if tool_name == TOOL_SKILL:
+            return SkillInstaller(self).update(version)
         if not install_prefix:
             previous_parent_path = os.path.dirname(tool.config.path) if tool.config.path else os.getenv('HOME')
             install_prefix = self.options.prefix \

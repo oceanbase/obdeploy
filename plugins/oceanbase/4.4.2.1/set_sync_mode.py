@@ -19,6 +19,7 @@ import time
 
 from const import MAX_PERFORMANCE, MAX_PROTECTION, MAX_AVAILABILITY
 from _deploy import ObserverIdentity, ObserverIdentityError
+from tool import check_tenant_sync_mode_support
 
 
 def _externalize_service_list(cluster_config, service_list):
@@ -84,6 +85,11 @@ def set_sync_mode(plugin_context, cursors=None, cluster_configs=None, *args, **k
         stdio.error('Missing cursor for primary or standby deploy.')
         stdio.stop_loading('fail')
         return plugin_context.return_false()
+
+    for deploy_name, cursor in ((primary_deploy_name, primary_cursor),
+                                (standby_deploy_name, standby_cursor)):
+        if not check_tenant_sync_mode_support(cursor, deploy_name, stdio):
+            return plugin_context.return_false()
 
     # Get passwords
     # Try to get standbyro password from options or config

@@ -18,6 +18,7 @@ from __future__ import absolute_import, division, print_function
 import time
 
 from _deploy import ObserverIdentity, ObserverIdentityError
+from tool import check_tenant_sync_mode_support
 
 
 def _parse_restore_source(restore_source):
@@ -224,6 +225,11 @@ def set_sync_mode_pre(plugin_context, cursors=None, cluster_configs=None, *args,
     if primary_role != 'PRIMARY':
         stdio.error("Upstream tenant %s in %s is not PRIMARY (current role: %s). Cascading standby configuration is not supported for this operation." % (primary_tenant_name, primary_deploy_name, primary_role))
         return plugin_context.return_false()
+
+    for deploy_name, cursor in ((primary_deploy_name, primary_cursor),
+                                (standby_deploy_name, standby_cursor)):
+        if not check_tenant_sync_mode_support(cursor, deploy_name, stdio):
+            return plugin_context.return_false()
 
     # 4. Check sync latency < 5s
     # Primary END_SCN - Standby SYNC_SCN

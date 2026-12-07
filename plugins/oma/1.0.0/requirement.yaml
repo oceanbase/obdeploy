@@ -1,0 +1,3 @@
+openjdk-jre:
+  min_version: '1.8'
+  max_version: '1.9'

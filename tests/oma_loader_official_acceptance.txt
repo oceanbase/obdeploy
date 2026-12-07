@@ -1,0 +1,78 @@
+OMA / OBLoader / OBDumper 正式包真机验收（2026-10-13）
+
+结论：本轮 OBD 工具安装及生命周期测试通过，使用正式产品归档和真实
+Linux obd 可执行文件。未使用 synthetic 工具载荷或 Python 导入替身。
+
+代码与审查
+  OBD 分支：codex/oma-loader-tools-4.8，目标 dev_4.8.0
+  测试代码：0a16e4ebe72955a500ef1eb34698526a97f5a713
+  MR：https://gitlab.oceanbase-dev.com/oceanbase/ob-deploy/-/merge_requests/996
+  OMA RPM：d39b944（codex/rpm-review-fixes）
+  Loader/Dumper RPM：e7d3a15（codex/rpm-review-fixes）
+  三位独立审查者 correctness / compatibility / test 最终一致通过。
+  OBD 完整回归：158 passed；追加 work/db 后工具回归：37 passed。
+  两个 RPM 仓库回归：各 5 passed；git diff --check 通过。
+
+真实环境与产物
+  机器：gaoyunshan.gys@11.161.204.52，CentOS 7，x86_64，普通用户。
+  隔离目录：/home/gaoyunshan.gys/codex-oma-loader-test/live-040600955
+  可执行文件：上述目录/bin/obd（4.8.0.test.0a16e4ebe）。
+  OBD_HOME 与 HOME 指向上述目录/runtime-home；插件来自同一测试分支。
+  现有 /usr/bin/obd、系统 Java 与其他部署没有被替换。
+  rpms/ 包含 oma-4.4.2-1.el7.noarch.rpm、
+  oma-4.4.2_BP1-1.el7.noarch.rpm、ob-loader-dumper-4.3.7-3.el7.noarch.rpm。
+  Loader Release 1 -> 3 是同一个正式 4.3.7 ZIP 的测试重打包，
+  用于验证 RPM Release 升级，不代表上游产品出了新版本。
+
+正式来源与 SHA-256
+  OMA 4.4.2 / BP1：通过已授权 OBGlobal 制品平台下载。
+  oma-4.4.2.tar.gz：
+    5c3ac6bca41b058a0a58267c230bfb4c5a646e3098cdd58e6936aeeafc41bcd2
+  oma-4.4.2-BP1.tar.gz：
+    8c5cb1aaf412b1a7cb98a93fdb155223991c906bcfa4c03a62380d670baee7f6
+  Loader/Dumper：用户提供的 Downloads/ob-loader-dumper-4.3.7-RELEASE.zip。
+    16d6ba33b17a774645d06207703309c88b81d39c78b4f9644a7829aa03e374a1
+  JRE：OceanBase 官方 development-kit/el/7/x86_64 镜像。
+  openjdk-jre-1.8.0_322-b09.el7.x86_64.rpm：
+    94920bed084fef3b156fe0ec1dcd9afadee89d71b9cfe1202e530ee11fd3cd39
+  注：该官方 RPM 名称/元数据为 8u322，实际 java -version 为 Temurin
+  1.8.0_332-b09；两者均满足 Java 8u300+，没有修改其载荷或版本输出。
+
+真实命令与结果
+  obd mirror clone <正式 RPM>：通过，全部从隔离本地镜像选包。
+  obd tool install obloader -V 4.3.7 -p <prefix> -y：通过。
+  obloader / obdumper --help 与 --version：通过，显示 4.3.7-RELEASE。
+  obd tool install oma -V 4.4.2 -p <prefix> -y：通过。
+  oma --help：通过，从安装目录以外运行，原厂 JAR 与配置正确定位。
+  遮蔽 PATH 中系统 Java 后安装：通过，自动复制并运行官方私有 JRE。
+  obd tool update oma -p <新 prefix> -y：通过，自动选中 4.4.2_BP1。
+  obd tool update obdumper -y：通过，两个入口共享同一个包并升级 Release。
+  升级后 9 个配置/数据标记文件 SHA-256 不变，SQLite 用户记录仍可读取。
+  记录覆盖 config、conf、logs、convert、upload、pdf/jpg、work/db 和 output。
+  重复 install：返回 1，提示已安装；重复 update：返回 0，提示已经最新。
+  指定较旧版本 update：不降级；指定不存在版本：返回 1，当前版本不变。
+  obd tool uninstall oma / obloader -y：通过，配置与数据保留，入口移除。
+  含空格 prefix 的 install --force：返回 1，明确报不支持的路径，无目录残留。
+  再次 install oma / obdumper：通过，数据与 SQLite 记录保留，入口正常运行。
+  obd tool uninstall <tool> --purge-data -y：通过，清除本轮隔离的工具数据。
+
+打包与实现修正
+  保留原厂全部文件；禁用构建机 RPM 后处理，避免修改 JAR，以及用
+  CentOS 7 Python 2 编译 OMA 的 Python 3 helper 导致构建失败。
+  逐文件比对：OMA 4.4.2 的 255 个文件、BP1 的 253 个文件（各 200 个
+  JAR），Loader/Dumper 的 193 个文件（169 个 JAR）均与原归档完全一致。
+  日志和生成数据持久化；PDF 字体、模板等静态资源随版本更新。
+  按原厂脚本限制检查安装路径、解析后路径及 Java 路径，force 不绕过。
+
+可复查证据
+  远端：隔离目录/evidence/，包括命令输出、trace ID、构建输出与 SHA-256。
+  本地：/Users/gaoyunshan/workspace/pyworkspace/ob-deploy-reports/oma-loader-20261013/
+  最终结果：OFFICIAL_UPGRADE_PRESERVATION=PASS、SQLITE_USER_ROW_PRESERVED=PASS、
+  OFFICIAL_UNINSTALL_RETAIN_DATA=PASS、OFFICIAL_REINSTALL_RETAIN_DATA=PASS、
+  OFFICIAL_LIFECYCLE_PURGE=PASS。
+
+验收边界
+  本轮验证正式工具启动与 OBD 包管理链路，未执行实际数据库迁移、
+  导入导出或连接生产数据库。aarch64、EL8 与制品平台构建任务未在本轮验收。
+  RPM 尚未发布到在线镜像；本轮使用 mirror clone 导入，不能据此声称
+  未预置 RPM 的线上 install 已经通过。内置 JAR 的跨架构运行仍需 ARM 实测。

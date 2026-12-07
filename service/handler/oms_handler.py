@@ -27,7 +27,6 @@ from concurrent.futures import Future, TimeoutError as FutureTimeoutError
 from threading import Event, Lock, Thread
 
 from _rpm import Version
-from _types import Capacity
 from service.handler.base_handler import BaseHandler
 from service.handler.rsa_handler import RSAHandler
 from service.common import log, task, util, const
@@ -37,7 +36,6 @@ from service.model.deployments import OMSDeploymentStatus, DeploymentStatus, Dep
 from service.model.task import TaskStatus, TaskResult, TaskInfo, PreCheckResult, PrecheckTaskInfo, PrecheckEventResult, TaskStepInfo
 from _deploy import Deploy, DeployStatus, DeployConfigStatus
 from _errno import CheckStatus
-from ssh import LocalClient
 from tool import YamlLoader
 
 
@@ -1552,29 +1550,42 @@ class OmsHandler(BaseHandler):
 
     def meta_info_backup(self, backup_path, pre_check):
         data = {"error": '', 'success': False}
-        exist_ret = LocalClient.execute_command(
-            f"if [ -e '{backup_path}' ]; then echo exist; else echo not_exist; fi").stdout.strip()
-        if exist_ret == 'exist':
-            check_empty_ret = LocalClient.execute_command(
-                f"if [ -d '{backup_path}' ]; then "
-                f"res=$(find '{backup_path}' -maxdepth 1 -mindepth 1 -not -name 'lost+found' -not -name '.DS_Store' 2>/dev/null | head -n 1); "
-                f"if [ -n \"$res\" ]; then echo not_empty; else echo empty; fi; "
-                f"else echo not_dir; fi"
-            ).stdout.strip()
-            if check_empty_ret == 'not_empty':
-                data['error'] = 'backup_path is exist and not empty'
+        is_symlink = os.path.islink(backup_path)
+        if not is_symlink and os.path.isdir(backup_path):
+            try:
+                ignored_entries = {'lost+found', '.DS_Store'}
+                if any(entry not in ignored_entries for entry in os.listdir(backup_path)):
+                    data['error'] = 'backup_path is exist and not empty'
+                    return data
+            except OSError as e:
+                data['error'] = str(e)
                 return data
 
-        ret = LocalClient.execute_command(f"mkdir -p {backup_path}")
-        if not ret:
-            error = ret.stderr
-            data['error'] = error
+        try:
+            os.makedirs(backup_path, exist_ok=True)
+        except OSError as e:
+            data['error'] = str(e)
             return data
-        if Capacity(LocalClient.execute_command(f"df -BG {backup_path} | awk 'NR==2 {{print $4}}'").stdout.strip()).bytes < 2 << 30:
+        try:
+            free_space = shutil.disk_usage(backup_path).free
+        except OSError as e:
+            data['error'] = str(e)
+            return data
+        if free_space < 2 << 30:
             data['error'] = 'backup_path is not enough space. (need: 2G)'
             return data
         else:
-            LocalClient.execute_command(f"rm -rf {backup_path}")
+            try:
+                if is_symlink:
+                    os.unlink(backup_path)
+                else:
+                    shutil.rmtree(backup_path)
+            except OSError as e:
+                # The former rm -rf probe ignored cleanup failures. Keep that
+                # behavior for mount points and protected filesystem entries.
+                log.get_logger().warning(
+                    'Failed to clean OMS backup path %s after precheck: %s',
+                    backup_path, e)
 
         if pre_check:
             data['success'] = True

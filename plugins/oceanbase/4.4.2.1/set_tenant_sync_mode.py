@@ -15,6 +15,7 @@
 
 from const import MAX_AVAILABILITY, MAX_PROTECTION
 from _deploy import ObserverIdentity, ObserverIdentityError
+from tool import check_tenant_sync_mode_support
 import time
 
 
@@ -25,6 +26,28 @@ def _externalize_service_list(cluster_config, service_list):
 
 
 def set_tenant_sync_mode(plugin_context, cursors=None, cluster_configs=None, create_tenant_options=[], standbyro_password='', *args, **kwargs):
+    completed = False
+    try:
+        completed = _set_tenant_sync_mode(
+            plugin_context, cursors, cluster_configs, create_tenant_options, standbyro_password,
+            *args, **kwargs)
+        return plugin_context.return_true() if completed else plugin_context.return_false()
+    finally:
+        if not completed:
+            options = create_tenant_options or [plugin_context.options]
+            tenants = ', '.join(getattr(option, 'tenant_name', None) or plugin_context.cmds[2]
+                                for option in options)
+            plugin_context.stdio.warn(
+                'Standby creation and relationship persistence have already run for %s in %s, '
+                'but sync-mode setup did not complete. Do not assume strong synchronization '
+                'or repeat create-standby. Inspect both tenants with tenant show and SQL '
+                '(role, protection mode, sync destinations and replay); after correcting '
+                'the cause, use tenant set-sync-mode to finish. Existing tenants, resources '
+                'and relationships were retained; no automatic rollback was attempted.' %
+                (tenants, plugin_context.cluster_config.deploy_name))
+
+
+def _set_tenant_sync_mode(plugin_context, cursors=None, cluster_configs=None, create_tenant_options=[], standbyro_password='', *args, **kwargs):
     stdio = plugin_context.stdio
     cmds = plugin_context.cmds
 
@@ -34,16 +57,25 @@ def set_tenant_sync_mode(plugin_context, cursors=None, cluster_configs=None, cre
     multi_options = create_tenant_options if create_tenant_options else [plugin_context.options]
     cluster_configs = cluster_configs or plugin_context.get_variable('cluster_configs') or {}
 
+    cursors = cursors or {}
     primary_cursor = cursors.get(primary_deploy_name)
     standby_cursor = cursors.get(standby_deploy_name)
     if not primary_cursor or not standby_cursor:
         stdio.error('Missing cursor for primary or standby deploy.')
-        return plugin_context.return_false()
+        return False
 
     for options in multi_options:
-        sync_mode = getattr(options, 'sync_mode', 'performance').strip().lower()
+        sync_mode = (getattr(options, 'sync_mode', None) or 'performance').strip().lower()
         if sync_mode == 'performance':
             continue
+
+        if sync_mode not in ('availability', 'protection'):
+            stdio.error('Invalid sync mode: %s.' % sync_mode)
+            return False
+        for deploy_name, cursor in ((primary_deploy_name, primary_cursor),
+                                    (standby_deploy_name, standby_cursor)):
+            if not check_tenant_sync_mode_support(cursor, deploy_name, stdio):
+                return False
 
         stdio.start_loading('Set tenant sync mode %s' % sync_mode)
 
@@ -53,13 +85,13 @@ def set_tenant_sync_mode(plugin_context, cursors=None, cluster_configs=None, cre
         if not primary_res or not primary_res['ip_list']:
             stdio.error("fail to get {}'s ip list".format(primary_deploy_name))
             stdio.stop_loading('fail')
-            return plugin_context.return_false()
+            return False
 
         standby_res = standby_cursor.fetchone(sql, (standby_tenant,))
         if not standby_res or not standby_res['ip_list']:
             stdio.error("fail to get {}'s ip list".format(standby_deploy_name))
             stdio.stop_loading('fail')
-            return plugin_context.return_false()
+            return False
 
         try:
             # Validate and externalize both endpoint lists before executing
@@ -71,7 +103,7 @@ def set_tenant_sync_mode(plugin_context, cursors=None, cluster_configs=None, cre
         except ObserverIdentityError as e:
             stdio.error(str(e))
             stdio.stop_loading('fail')
-            return plugin_context.return_false()
+            return False
         stdio.verbose(
             'Resolved sync standby endpoints: primary=%s, standby=%s' % (
                 standby_service, primary_service))
@@ -107,7 +139,7 @@ def set_tenant_sync_mode(plugin_context, cursors=None, cluster_configs=None, cre
             if not max_schema_res or not max_schema_res.get('max_schema'):
                 stdio.error('Failed to query primary tenant schema info.')
                 stdio.stop_loading('fail')
-                return plugin_context.return_false()
+                return False
             max_schema_version = max_schema_res['max_schema']
             sql_check_schema = "SELECT COUNT(*) as cnt FROM oceanbase.__all_virtual_server_schema_info WHERE tenant_id = %s AND refreshed_schema_version < %s AND (svr_ip, svr_port) IN (SELECT svr_ip, svr_port FROM oceanbase.gv$ob_units WHERE tenant_id = %s)" % (standby_tenant_id, max_schema_version, standby_tenant_id)
             check_res = standby_cursor.fetchone(sql_check_schema, stdio=stdio)
@@ -120,13 +152,13 @@ def set_tenant_sync_mode(plugin_context, cursors=None, cluster_configs=None, cre
         if not primary_cursor.execute(sql_primary_dest, stdio=stdio):
             stdio.error('Primary set SYNC_STANDBY_DEST failed.')
             stdio.stop_loading('fail')
-            return plugin_context.return_false()
+            return False
         # 2. Standby: set sync standby dest to primary
         sql_standby_dest = 'ALTER SYSTEM SET SYNC_STANDBY_DEST = "%s" tenant="%s"' % (dest_standby, standby_tenant)
         if not standby_cursor.execute(sql_standby_dest, stdio=stdio):
             stdio.error('Standby set SYNC_STANDBY_DEST failed.')
             stdio.stop_loading('fail')
-            return plugin_context.return_false()
+            return False
 
         # 3. Wait for sync_scn gap < 5s before upgrading protection mode
         sql_sync_scn = "SELECT sync_scn FROM oceanbase.DBA_OB_TENANTS WHERE tenant_id = %s"
@@ -150,7 +182,7 @@ def set_tenant_sync_mode(plugin_context, cursors=None, cluster_configs=None, cre
         if not primary_cursor.execute(set_mode_sql, args=(primary_tenant,), stdio=stdio):
             stdio.error('Primary set sync mode to %s failed.' % sync_mode)
             stdio.stop_loading('fail')
-            return plugin_context.return_false()
+            return False
 
         # time.sleep(10)
 
@@ -172,7 +204,7 @@ def set_tenant_sync_mode(plugin_context, cursors=None, cluster_configs=None, cre
         if not synced:
             stdio.error('Verification timeout: failed to reach %s sync mode within %ds' % (expected_mode, max_wait))
             stdio.stop_loading('fail')
-            return plugin_context.return_false()
+            return False
 
     stdio.stop_loading('succeed')
-    return plugin_context.return_true()
+    return True

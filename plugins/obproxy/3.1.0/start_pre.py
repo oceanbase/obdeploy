@@ -28,12 +28,10 @@ def start_pre(plugin_context, need_bootstrap=False, *args, **kwargs):
     pid_path = {}
     obproxy_config_server_url = plugin_context.get_variable('obproxy_config_server_url')
 
-    if not getattr(options, 'with_parameter', False):
-        use_parameter = False
-    else:
+    with_parameter = getattr(options, 'with_parameter', False)
+    if with_parameter:
         # Bootstrap is required when starting with parameter, ensure the passwords are correct.
         need_bootstrap = True
-        use_parameter = True
 
     for server in cluster_config.servers:
         client = clients[server]
@@ -42,13 +40,17 @@ def start_pre(plugin_context, need_bootstrap=False, *args, **kwargs):
         if not server_config.get('obproxy_config_server_url') and obproxy_config_server_url:
             server_config['obproxy_config_server_url'] = obproxy_config_server_url
 
-        if not client.execute_command('ls %s/etc/obproxy_config.bin' % home_path):
+        config_exists = bool(client.execute_command(
+            'test -s %s/etc/obproxy_config.bin || test -s %s/etc/proxyconfig_v1.db' % (home_path, home_path)))
+        # A failed first start followed by stop may leave no configuration or an empty file.
+        use_parameter = with_parameter or not config_exists
+        if not config_exists:
             need_bootstrap = True
 
         pid_path[server] = "%s/run/obproxy-%s-%s.pid" % (home_path, server.ip, server_config["listen_port"])
 
         start_parameters = {}
-        if new_cluster_config:
+        if new_cluster_config and config_exists:
             old_config = plugin_context.cluster_config.get_server_conf_with_default(server)
             new_config = new_cluster_config.get_server_conf_with_default(server)
             for key in new_config:
@@ -68,7 +70,7 @@ def start_pre(plugin_context, need_bootstrap=False, *args, **kwargs):
             start_unuse = ['home_path', 'observer_sys_password', 'obproxy_sys_password', 'observer_root_password']
             get_value = lambda key: "'%s'" % start_parameters[key] if isinstance(server_config[key], str) else start_parameters[key]
             opt_str = []
-            if not new_cluster_config:
+            if not new_cluster_config or not config_exists:
                 if server_config.get('obproxy_sys_password'):
                     obproxy_sys_password = hashlib.sha1(start_parameters['obproxy_sys_password'].encode("utf-8")).hexdigest()
                 else:

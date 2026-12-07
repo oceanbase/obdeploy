@@ -15,6 +15,8 @@
 
 from __future__ import absolute_import, division, print_function
 
+import const
+
 import json
 import os
 
@@ -43,7 +45,7 @@ def prepare_conf(repositories, cluster_config, clients, stdio):
     cdcro_password = None
     ob_sys_username = None
 
-    for comp in ["oceanbase", "oceanbase-ce", "oceanbase.ai"]:
+    for comp in ["oceanbase", "oceanbase-ce"] + const.COMPS_OB_AI:
         if comp in cluster_config.depends:
             observer_globals = cluster_config.get_depend_config(comp)
             cdcro_password = observer_globals.get('cdcro_password')
