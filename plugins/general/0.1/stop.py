@@ -31,6 +31,7 @@ def stop(plugin_context, *args, **kwargs):
     servers_pid_filenames = plugin_context.get_variable('servers_pid_filenames')
     port_keys = plugin_context.get_variable('port_keys')
     sudo_command = plugin_context.get_variable('sudo_command', default='')
+    stop_server = plugin_context.get_variable('stop_server')
 
     stdio.start_loading('Stop %s ' % cluster_config.name)
     success = True
@@ -38,6 +39,13 @@ def stop(plugin_context, *args, **kwargs):
         server_config = cluster_config.get_server_conf(server)
         client = clients[server]
         home_path = server_config['home_path']
+        if stop_server:
+            result = stop_server(client, home_path)
+            if not result:
+                stdio.stop_loading('fail')
+                stdio.error('Failed to stop %s on %s: %s' % (cluster_config.name, server, result.stderr.strip()))
+                return plugin_context.return_false()
+            continue
         pid_filename_list = []
         if servers_pid_filenames:
             pid_filename_list = servers_pid_filenames[server]
@@ -66,6 +74,10 @@ def stop(plugin_context, *args, **kwargs):
         if not success:
             stdio.stop_loading('fail')
             return plugin_context.return_true()
+
+    if stop_server:
+        stdio.stop_loading('succeed')
+        return plugin_context.return_true()
 
     count = 10
     check = lambda client, pid, port: confirm_port(client, pid, port) if count < 5 else get_port_socket_inode(client, port)

@@ -11,9 +11,15 @@ from optparse import Values
 from types import SimpleNamespace
 from unittest import mock
 
+import paramiko
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
 import const
 from _deploy import ClusterConfig, DeployConfigStatus, DeployStatus, ServerConfig
+from _plugin import ScriptPlugin
 from core import ObdHome
+from ssh import SshClient, SshConfig
 
 
 class FakeServer(object):
@@ -642,7 +648,7 @@ class OcpTakeoverRequestMaskingTest(unittest.TestCase):
         }, stdio=plugin_context.stdio)
         cluster_config.get_global_conf.assert_not_called()
 
-    def test_takeover_uses_effective_first_server_connection_config(self):
+    def _takeover_context(self):
         server = FakeServer()
         cluster_config = mock.Mock()
         cluster_config.servers = [server]
@@ -672,9 +678,20 @@ class OcpTakeoverRequestMaskingTest(unittest.TestCase):
         plugin_context.get_return.return_value = precheck_result
         plugin_context.return_true.return_value = True
 
+        plugin_context.return_false.return_value = False
+        return plugin_context, server, cursor
+
+    def test_takeover_uses_effective_first_server_connection_config(self):
+        plugin_context, server, cursor = self._takeover_context()
+        cluster_config = plugin_context.cluster_config
+        plugin_context.clients[server].config.key_filename = '/unused'
+
         self.assertTrue(self.takeover.takeover(
             plugin_context, cursors={server: cursor}))
 
+        self.assertEqual({
+            'type': 'PASSWORD', 'username': 'root', 'passphrase': 'ssh-password',
+        }, cursor.create_credential.call_args[0][0]['sshCredentialProperty'])
         takeover_data = cursor.take_over.call_args[0][0]
         self.assertEqual(3881, takeover_data['port'])
         self.assertEqual(
@@ -682,6 +699,127 @@ class OcpTakeoverRequestMaskingTest(unittest.TestCase):
         self.assertEqual(
             'server-proxy-password', takeover_data['proxyroPassword'])
         cluster_config.get_global_conf.assert_not_called()
+
+    def _key_context(self):
+        home = tempfile.TemporaryDirectory()
+        self.addCleanup(home.cleanup)
+        env = mock.patch.dict(os.environ, HOME=home.name)
+        env.start()
+        self.addCleanup(env.stop)
+        ssh_dir = os.path.join(home.name, '.ssh')
+        os.mkdir(ssh_dir)
+        context, server, cursor = self._takeover_context()
+        config = SshConfig(server.ip, password='', key_filename='')
+        client = SshClient(config, force_ssh=True)
+        transport = mock.Mock()
+        client.ssh_client.get_transport = mock.Mock(return_value=transport)
+        transport.is_authenticated.return_value = True
+        transport.auth_handler.auth_method = 'publickey'
+        context.clients[server] = ScriptPlugin.ClientForScriptPlugin(client, context.stdio)
+        return context, server, cursor, ssh_dir, transport.auth_handler
+
+    def _write_ed25519(self, ssh_dir):
+        path = os.path.join(ssh_dir, 'id_ed25519')
+        data = Ed25519PrivateKey.generate().private_bytes(
+            serialization.Encoding.PEM, serialization.PrivateFormat.OpenSSH,
+            serialization.NoEncryption())
+        with open(path, 'wb') as fd:
+            fd.write(data)
+        return paramiko.Ed25519Key.from_private_key_file(path)
+
+    def _assert_key_submitted(self, context, server, cursor, path):
+        self.assertTrue(self.takeover.takeover(context, cursors={server: cursor}))
+        prop = cursor.create_credential.call_args[0][0]['sshCredentialProperty']
+        self.assertEqual('PRIVATE_KEY', prop['type'])
+        self.assertEqual('root', prop['username'])
+        with open(path) as fd:
+            self.assertTrue(prop['passphrase'] == fd.read())
+        self.assertEqual(2, cursor.take_over.call_args[0][0]['hostInfo']['credentialId'])
+
+    def test_default_ed25519_for_target_host(self):
+        for rsa_exists in (False, True):
+            with self.subTest(rsa_exists=rsa_exists):
+                context, server, cursor, ssh_dir, handler = self._key_context()
+                if not rsa_exists:
+                    context.clients[server].config.key_filename = None
+                    context.clients[server].config.password = None
+                handler.private_key = self._write_ed25519(ssh_dir)
+                if rsa_exists:
+                    paramiko.RSAKey.generate(2048).write_private_key_file(
+                        os.path.join(ssh_dir, 'id_rsa'))
+                context.clients = {FakeServer('10.0.0.9'): mock.Mock(),
+                                   server: context.clients[server]}
+                self._assert_key_submitted(context, server, cursor, os.path.join(ssh_dir, 'id_ed25519'))
+
+    def test_default_rsa_and_local_execution(self):
+        for local in (False, True):
+            with self.subTest(local=local):
+                context, server, cursor, ssh_dir, handler = self._key_context()
+                path = os.path.join(ssh_dir, 'id_rsa')
+                handler.private_key = paramiko.RSAKey.generate(2048)
+                handler.private_key.write_private_key_file(path)
+                if local:
+                    context.clients[server].client._is_local = True
+                    context.clients[server].ssh_client.get_transport.return_value = None
+                self._assert_key_submitted(context, server, cursor, path)
+
+    def test_explicit_key_takes_precedence(self):
+        context, server, cursor, ssh_dir, handler = self._key_context()
+        handler.private_key = self._write_ed25519(ssh_dir)
+        path = os.path.join(ssh_dir, 'custom')
+        paramiko.RSAKey.generate(2048).write_private_key_file(path)
+        context.clients[server].config.key_filename = path
+        self._assert_key_submitted(context, server, cursor, path)
+
+    def test_missing_explicit_key_does_not_fall_back(self):
+        context, server, cursor, ssh_dir, handler = self._key_context()
+        handler.private_key = self._write_ed25519(ssh_dir)
+        context.clients[server].config.key_filename = os.path.join(ssh_dir, 'missing')
+        self.assertFalse(self.takeover.takeover(context, cursors={server: cursor}))
+        cursor.create_credential.assert_not_called()
+        cursor.take_over.assert_not_called()
+
+    def test_existing_credential_does_not_require_a_key(self):
+        context, server, cursor, _, _ = self._key_context()
+        context.options.credential_name = 'existing'
+        cursor.list_credentials.return_value = {'data': {'contents': [
+            {'targetType': 'HOST', 'name': 'existing', 'id': 7}]}}
+        self.assertTrue(self.takeover.takeover(context, cursors={server: cursor}))
+        cursor.create_credential.assert_not_called()
+        self.assertEqual(7, cursor.take_over.call_args[0][0]['hostInfo']['credentialId'])
+        context.clients[server].ssh_client.get_transport.assert_not_called()
+
+    def test_unverified_default_key_is_not_submitted(self):
+        for case in ('missing', 'changed', 'invalid', 'different_hosts', 'certificate', 'no_auth'):
+            with self.subTest(case=case):
+                context, server, cursor, ssh_dir, handler = self._key_context()
+                handler.private_key = self._write_ed25519(ssh_dir)
+                path = os.path.join(ssh_dir, 'id_ed25519')
+                if case == 'missing':
+                    os.remove(path)
+                elif case == 'changed':
+                    self._write_ed25519(ssh_dir)
+                elif case == 'invalid':
+                    with open(path, 'w') as fd:
+                        fd.write('invalid-secret')
+                elif case == 'certificate':
+                    handler.private_key.public_blob = object()
+                elif case == 'different_hosts':
+                    other = FakeServer('10.0.0.9')
+                    context.cluster_config.servers.append(other)
+                    client = mock.Mock()
+                    client._is_local = False
+                    transport = client.ssh_client.get_transport.return_value
+                    transport.auth_handler.auth_method = 'publickey'
+                    transport.auth_handler.private_key = paramiko.RSAKey.generate(2048)
+                    context.clients[other] = client
+                else:
+                    handler.private_key = None
+                self.assertFalse(self.takeover.takeover(context, cursors={server: cursor}))
+                cursor.create_credential.assert_not_called()
+                cursor.take_over.assert_not_called()
+                self.assertNotIn('invalid-secret', str(context.stdio.mock_calls))
+                self.assertIn('credential', str(context.stdio.error.call_args))
 
 
 if __name__ == '__main__':

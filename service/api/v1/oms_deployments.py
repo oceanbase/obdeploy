@@ -21,6 +21,10 @@ from service.handler import handler_utils
 from service.model.deployments import TaskInfo
 from service.model.task import TaskInfo, PrecheckTaskInfo, TaskLog
 from service.model.oms import OmsDeploymentConfig
+from service.model.oms_scale_out import (
+    ScaleOutSpec, ScaleOutPrecheckRequest, ScaleOutResumeRequest,
+    ScaleOutClosePreviewRequest, ScaleOutCloseRequest,
+)
 from service.api import response_utils
 
 router = APIRouter()
@@ -355,3 +359,129 @@ async def backup_oms(backup_path: str = Query(..., description="backup path"),
     handler = handler_utils.new_oms_handler()
     ret = handler.meta_info_backup(backup_path, pre_check)
     return response_utils.new_ok_response(ret)
+
+
+@router.post("/oms/deployments/{name}/scale_out/takeover",
+             response_model=OBResponse,
+             operation_id='takeover_oms_for_scale_out',
+             tags=['oms'])
+def takeover_oms_for_scale_out(name: str = Path(description='new deployment name'),
+                                host: str = Body(...), container_name: str = Body(...),
+                                user: str = Body(...), password: str = Body(...),
+                                port: int = Body(22, ge=1, le=65535)):
+    handler = handler_utils.new_oms_handler()
+    return response_utils.new_ok_response(
+        handler.takeover_for_scale_out(name, host, container_name, user, password, port))
+
+
+@router.get("/oms/deployments/{name}/scale_out/context",
+            response_model=OBResponse,
+            description='get OMS scale-out context',
+            operation_id='get_oms_scale_out_context',
+            tags=['oms'])
+def get_oms_scale_out_context(name: str = Path(description='deployment name')):
+    handler = handler_utils.new_oms_handler()
+    try:
+        return response_utils.new_ok_response(handler.get_scale_out_context(name))
+    except Exception as ex:
+        return response_utils.new_internal_server_error_exception(ex)
+
+
+@router.post("/oms/deployments/{name}/scale_out/precheck",
+             response_model=OBResponse,
+             description='precheck OMS scale-out',
+             operation_id='precheck_oms_scale_out',
+             tags=['oms'])
+def precheck_oms_scale_out(name: str = Path(description='deployment name'),
+                                 request: ScaleOutPrecheckRequest = ...):
+    handler = handler_utils.new_oms_handler()
+    try:
+        return response_utils.new_ok_response(handler.precheck_scale_out(name, request.spec))
+    except Exception as ex:
+        return response_utils.new_bad_request_exception(ex)
+
+
+@router.post("/oms/deployments/{name}/scale_out",
+             response_model=OBResponse,
+             description='start OMS scale-out',
+             operation_id='start_oms_scale_out',
+             tags=['oms'])
+def start_oms_scale_out(background_tasks: BackgroundTasks,
+                              name: str = Path(description='deployment name'),
+                              request: ScaleOutSpec = ...):
+    handler = handler_utils.new_oms_handler()
+    try:
+        return response_utils.new_ok_response(
+            handler.start_scale_out(
+                name, request.spec, request.check_id, request.topology_version, background_tasks
+            )
+        )
+    except Exception as ex:
+        return response_utils.new_bad_request_exception(ex)
+
+
+@router.get("/oms/deployments/{name}/scale_out/operations/{operation_id}",
+            response_model=OBResponse,
+            description='get OMS scale-out operation',
+            operation_id='get_oms_scale_out_operation',
+            tags=['oms'])
+def get_oms_scale_out_operation(name: str = Path(description='deployment name'),
+                                      operation_id: str = Path(description='operation id')):
+    handler = handler_utils.new_oms_handler()
+    try:
+        return response_utils.new_ok_response(handler.get_scale_out_operation(name, operation_id))
+    except Exception as ex:
+        return response_utils.new_not_found_exception(ex)
+
+
+@router.post("/oms/deployments/{name}/scale_out/operations/{operation_id}/resume",
+             response_model=OBResponse,
+             description='resume OMS scale-out',
+             operation_id='resume_oms_scale_out',
+             tags=['oms'])
+def resume_oms_scale_out(background_tasks: BackgroundTasks,
+                               name: str = Path(description='deployment name'),
+                               operation_id: str = Path(description='operation id'),
+                               request: ScaleOutResumeRequest = ...):
+    handler = handler_utils.new_oms_handler()
+    try:
+        return response_utils.new_ok_response(handler.resume_scale_out(name, operation_id, request.expected_revision, background_tasks))
+    except Exception as ex:
+        return response_utils.new_bad_request_exception(ex)
+
+
+@router.post("/oms/deployments/{name}/scale_out/operations/{operation_id}/close-preview",
+             response_model=OBResponse,
+             description='preview OMS scale-out partial closure',
+             operation_id='preview_oms_scale_out_close',
+             tags=['oms'])
+def preview_oms_scale_out_close(name: str = Path(description='deployment name'),
+                                      operation_id: str = Path(description='operation id'),
+                                      request: ScaleOutClosePreviewRequest = ...):
+    handler = handler_utils.new_oms_handler()
+    try:
+        return response_utils.new_ok_response(
+            handler.close_preview_scale_out(name, operation_id, request.expected_revision, request.keep_regions)
+        )
+    except Exception as ex:
+        return response_utils.new_bad_request_exception(ex)
+
+
+@router.post("/oms/deployments/{name}/scale_out/operations/{operation_id}/close",
+             response_model=OBResponse,
+             description='close OMS scale-out operation',
+             operation_id='close_oms_scale_out',
+             tags=['oms'])
+def close_oms_scale_out(name: str = Path(description='deployment name'),
+                              operation_id: str = Path(description='operation id'),
+                              request: ScaleOutCloseRequest = ...):
+    handler = handler_utils.new_oms_handler()
+    try:
+        return response_utils.new_ok_response(
+            handler.close_scale_out(
+                name, operation_id, request.expected_revision, request.keep_regions,
+                request.final_topology_digest, request.change_ref
+            )
+        )
+    except Exception as ex:
+        return response_utils.new_bad_request_exception(ex)

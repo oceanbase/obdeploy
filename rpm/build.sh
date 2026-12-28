@@ -169,7 +169,7 @@ function build()
     sed -i "s|<DOC_LINK>|$OBD_DOC_LINK|" _errno.py
     pip install -r $req_fn.txt || exit 1
     pip install -r plugins-$req_fn.txt --target=$BUILD_DIR/lib/site-packages || exit 1
-    pyinstaller --hidden-import=decimal --hidden-import=configparser -F obd.py || exit 1
+    pyinstaller --hidden-import=decimal --hidden-import=configparser --hidden-import=oms_scale_out -F obd.py || exit 1
     rm -f obd.py obd.spec
     cp -r plugins $BUILD_DIR/plugins
     cp -r config_parser $BUILD_DIR/config_parser

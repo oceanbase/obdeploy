@@ -3,7 +3,7 @@ import G6 from '@antv/g6';
 import { createNodeFromReact } from '@antv/g6-react-node';
 import { DNSNode, VIPNode, OBProxyNode, ClusterNode, ZoneNode } from './CustomNodes';
 
-const tooltip = new G6.Tooltip({
+const createTooltip = () => new G6.Tooltip({
   offsetX: 10,
   offsetY: 20,
   shouldBegin: (e) => {
@@ -13,14 +13,14 @@ const tooltip = new G6.Tooltip({
     const outDiv = document.createElement('div');
     const { tooltipInfo } = e.item.getModel();
     outDiv.style.width = '180px';
-    outDiv.innerHTML = `
-      <ul>
-        ${tooltipInfo &&
-      Object.keys(tooltipInfo)
-        .map((key) => `<li>${key}:${tooltipInfo[key]}</li>`)
-        .join('')
-      }
-      </ul>`;
+    const list = document.createElement('ul');
+    Object.entries(tooltipInfo || {}).forEach(([key, value]) => {
+      const item = document.createElement('li');
+      item.textContent = `${key}：${value}`;
+      list.appendChild(item);
+    });
+    outDiv.style.overflowWrap = 'anywhere';
+    outDiv.appendChild(list);
     return outDiv;
   },
   itemTypes: ['node'],
@@ -28,7 +28,6 @@ const tooltip = new G6.Tooltip({
 
 function config(width: number, height: number) {
   return {
-    container: 'topoContainer',
     width,
     height,
     linkCenter: true,
@@ -94,7 +93,7 @@ function config(width: number, height: number) {
         [0, 0.5],
       ],
     },
-    plugins: [tooltip],
+    plugins: [createTooltip()],
     nodeStateStyles: {
       hover: {
         fill: '#fff',

@@ -14,6 +14,9 @@
 # limitations under the License.
 
 import copy
+import fcntl
+import ipaddress
+import re
 import os
 import shutil
 import time
@@ -34,13 +37,159 @@ from service.common.task import Serial as serial
 from service.common.task import AutoRegister as auto_register
 from service.model.deployments import OMSDeploymentStatus, DeploymentStatus, Deployment
 from service.model.task import TaskStatus, TaskResult, TaskInfo, PreCheckResult, PrecheckTaskInfo, PrecheckEventResult, TaskStepInfo
-from _deploy import Deploy, DeployStatus, DeployConfigStatus
+from _deploy import Deploy, DeployManager, DeployStatus, DeployConfigStatus
 from _errno import CheckStatus
+from oms_scale_out import OmsScaleOutCoordinator, OmsScaleOutError, ScaleOutStore, WorkerBusy, operation_targets, topology_digest
 from tool import YamlLoader
 
 
 @singleton
 class OmsHandler(BaseHandler):
+
+    def _scale_out_coordinator(self, name, runtime=False):
+        # Status reads use the atomically replaced operation record even while an execution holds the deployment lock.
+        manager = DeployManager(self.obd.home_path, stdio=self.obd.stdio)
+        deploy = manager.get_deploy_config(name)
+        if not deploy:
+            raise OmsScaleOutError('No such deploy: %s' % name)
+        obd = self.obd.fork(deploy=deploy)
+        component_name = obd.find_managed_oms_component(deploy)
+        if runtime:
+            repositories = obd.load_local_repositories(deploy.deploy_info)
+            obd.set_repositories(repositories)
+            obd.search_param_plugin_and_apply(repositories, deploy.deploy_config)
+        return OmsScaleOutCoordinator(obd, deploy, component_name)
+
+    def get_scale_out_context(self, name):
+        coordinator = self._scale_out_coordinator(name)
+        deploy = coordinator.deploy
+        cluster_config = deploy.deploy_config.components[coordinator.component_name]
+        pending = coordinator.find_pending()
+        topology = cluster_config.get_global_conf().get('regions', [])
+        reason_code, reason = self._scale_out_unavailable(deploy)
+        if pending:
+            reason_code = 'OPERATION_PENDING'
+            reason = '扩容任务 %s 正在处理。' % pending['operation_id']
+        return {
+            'can_start': not reason,
+            'reason': reason,
+            'reason_code': reason_code,
+            'component': coordinator.component_name,
+            'topology_version': topology_digest(topology),
+            'regions': topology,
+            'operation_id': pending['operation_id'] if pending else None,
+        }
+
+    @staticmethod
+    def _scale_out_unavailable(deploy):
+        if deploy.deploy_info.status != DeployStatus.STATUS_RUNNING:
+            return 'DEPLOYMENT_NOT_RUNNING', '仅运行中的 OMS 部署支持扩容。'
+        if deploy.deploy_info.config_status != DeployConfigStatus.UNCHNAGE:
+            return 'DEPLOYMENT_CONFIG_PENDING', '请先使待生效的部署配置生效。'
+        return None, None
+
+    def precheck_scale_out(self, name, spec):
+        coordinator = self._scale_out_coordinator(name, runtime=True)
+        _, reason = self._scale_out_unavailable(coordinator.deploy)
+        if reason:
+            raise OmsScaleOutError(reason)
+        _, normalized, topology, _, _, _ = coordinator.inspect_request(spec, precheck_only=True)
+        return coordinator.precheck(topology, normalized)
+
+    def start_scale_out(self, name, spec, check_id=None, topology_version=None, background_tasks=None):
+        coordinator = self._scale_out_coordinator(name)
+        with coordinator.deploy_lock():
+            coordinator = self._scale_out_coordinator(name, runtime=True)
+            # Replays are matched before precheck, since their nodes may already belong to the deployment.
+            operation, normalized, old_topology, topology, digest, _ = coordinator.inspect_request(spec)
+            if operation:
+                return coordinator.get_status(operation['operation_id'])
+            _, reason = self._scale_out_unavailable(coordinator.deploy)
+            if reason:
+                raise OmsScaleOutError(reason)
+            if str(check_id or '').strip() != normalized['operation']['request_id']:
+                raise OmsScaleOutError('The precheck ID does not match the execution request.')
+            precheck = coordinator.precheck(topology, normalized)
+            if precheck['result'] != 'SUCCESS':
+                raise OmsScaleOutError('Scale-out precheck failed.')
+            if topology_version != precheck['topology_digest']:
+                raise OmsScaleOutError('Scale-out topology changed after precheck.')
+            operation_data = normalized['operation']
+            operation = coordinator.start(
+                old_topology, topology, operation_data, digest, 3600, web=True,
+                runtime_kwargs={
+                    'target_topology': topology,
+                    'target_locations': [item['cm_location'] for item in operation_targets(topology, operation_data)],
+                    'node_configs': normalized['node_configs'],
+                }
+            )
+        operation_id = operation['operation_id']
+        if background_tasks is None:
+            return self._execute_scale_out(name, operation_id)
+        background_tasks.add_task(self._dispatch_scale_out, name, operation_id)
+        return coordinator.get_status(operation_id)
+
+    def _dispatch_scale_out(self, name, operation_id):
+        try:
+            self._execute_scale_out(name, operation_id)
+        except WorkerBusy:
+            # The durable queue is also drained by the Web recovery loop.
+            return
+
+    def _execute_scale_out(self, name, operation_id):
+        coordinator = self._scale_out_coordinator(name)
+        with coordinator.deploy_lock():
+            operation = coordinator.load_operation(operation_id)
+            legacy = not operation.get('execution_protocol') and not operation.get('worker_state')
+            if operation['status'] == 'RUNNING' and (legacy or operation.get('worker_state') == 'active'):
+                coordinator.recover_worker(operation)
+            elif operation['status'] == 'RUNNING':
+                try:
+                    coordinator = self._scale_out_coordinator(name, runtime=True)
+                    coordinator.run_pending(operation_id)
+                except Exception as error:
+                    coordinator.mark_operation_failed(coordinator.load_operation(operation_id), str(error))
+                    raise
+            else:
+                coordinator = self._scale_out_coordinator(name, runtime=True)
+            return coordinator.complete(operation_id)
+
+    def recover_scale_out_tasks(self):
+        manager = DeployManager(self.obd.home_path, stdio=self.obd.stdio)
+        for deploy in manager.get_deploy_configs():
+            try:
+                store = ScaleOutStore(deploy, self.obd.stdio)
+                for operation in store.load().get(deploy.name, {}).values():
+                    legacy_running = operation['status'] == 'RUNNING' and not operation.get('execution_protocol')
+                    pending_web = operation.get('web') and operation.get('commit_state') == 'READY_TO_COMMIT'
+                    if operation.get('worker_state') in ('queued', 'active') or legacy_running or pending_web:
+                        self._execute_scale_out(deploy.name, operation['operation_id'])
+            except WorkerBusy:
+                continue
+            except Exception:
+                log.get_logger().exception('Failed to recover OMS scale-out in %s', deploy.name)
+
+    def get_scale_out_operation(self, name, operation_id):
+        return self._scale_out_coordinator(name).get_status(operation_id)
+
+    def resume_scale_out(self, name, operation_id, expected_revision, background_tasks=None):
+        coordinator = self._scale_out_coordinator(name)
+        coordinator.resume(operation_id, expected_revision, defer=True)
+        if background_tasks is None:
+            return self._execute_scale_out(name, operation_id)
+        background_tasks.add_task(self._dispatch_scale_out, name, operation_id)
+        return coordinator.get_status(operation_id)
+
+    def close_preview_scale_out(self, name, operation_id, expected_revision, keep_regions):
+        coordinator = self._scale_out_coordinator(name)
+        return coordinator.close_preview(operation_id, expected_revision, keep_regions)
+
+    def close_scale_out(self, name, operation_id, expected_revision, keep_regions,
+                        final_topology_digest, change_ref):
+        coordinator = self._scale_out_coordinator(name)
+        with coordinator.deploy_lock():
+            coordinator = self._scale_out_coordinator(name, runtime=True)
+            return coordinator.close(operation_id, expected_revision, keep_regions, final_topology_digest, change_ref)
 
     PRECHECK_RESULT_CACHE_SIZE = 32
     PRECHECK_TIMEOUT_SECONDS = 900
@@ -1266,15 +1415,21 @@ class OmsHandler(BaseHandler):
         return task_info
 
     def list_oms_deployments(self):
-        deployments = self.obd.deploy_manager.get_deploy_configs()
+        manager = DeployManager(self.obd.home_path, stdio=self.obd.stdio)
         deploys = []
         obd_deploy_status = ['running', 'stopped', 'upgrading']
-        for deployment in deployments:
-            deploy = self.obd.deploy_manager.get_deploy_config(deployment.name)
+        for deploy in manager.get_deploy_configs():
             for oms in [const.OMS, const.OMS_CE]:
-                if oms in deploy.deploy_config.components and deployment.deploy_info.status.value in obd_deploy_status:
-                    deploy = Deployment(name=deployment.name, status=deployment.deploy_info.status.value.upper())
-                    deploys.append(deploy)
+                if oms in deploy.deploy_config.components and deploy.deploy_info.status.value in obd_deploy_status:
+                    config = deploy.deploy_config.components[oms]
+                    global_config = config.get_global_conf()
+                    deploys.append(Deployment(
+                        name=deploy.name,
+                        status=deploy.deploy_info.status.value.upper(),
+                        component=oms,
+                        version=config.version,
+                        image='%s:%s' % (global_config.get('image_name', oms), global_config.get('tag', config.version)),
+                    ))
         return deploys
 
     def get_upgrade_info(self, name):
@@ -1495,50 +1650,132 @@ class OmsHandler(BaseHandler):
             task_info.status = TaskStatus.FINISHED
         return task_info
 
+    def takeover_for_scale_out(self, name, host, container_name, user, password, port):
+        return self._takeover_oms(name, host, container_name, user, password, port, for_scale_out=True)
+
     def takeover_oms(self, cluster_name, host, container_name, user, password, port):
-        password = RSAHandler().decrypt_private_key(password) if password is not None else password
-        ssh_info = {"host": host, "username": user, "password": password, "port": port}
-        repository = self.obd.repository_manager.get_repository_allow_shadow(const.OMS_CE, '1.0.0')
-        self.obd.set_repositories([repository])
-        data = {
-            "nodes": '',
-            "success": False,
-            "error": ''
-        }
+        return self._takeover_oms(cluster_name, host, container_name, user, password, port, for_scale_out=False)
 
-        workflows = self.obd.get_workflows('get_takeover_config')
-        if not self.obd.run_workflow(workflows, **{repository.name: {"ssh_info": ssh_info, "container_name": container_name}}):
-            error = self.obd.get_namespace(const.OMS_CE).get_return('get_takeover_config').get_return('error') or []
-            data['error'] = error
-            return data
+    def _takeover_oms(self, name, host, container_name, user, password, port, for_scale_out):
+        def failure(code):
+            if for_scale_out:
+                return dict(success=False, error=code)
+            messages = {
+                'NAME_EXISTS': 'Deployment name already exists. Select the existing OBD deployment or use a new name.',
+                'ALREADY_MANAGED': 'This OMS cluster is already managed. Select the existing OBD deployment.',
+                'INVALID_INPUT': 'Check the deployment name and connection settings.',
+                'DISCOVERY_FAILED': 'Check the OMS container, SSH access and MetaDB configuration.',
+            }
+            return dict(success=False, nodes='', error=messages.get(code, 'Failed to take over OMS.'))
 
-        config = self.obd.get_namespace(const.OMS_CE).get_return('get_takeover_config').get_return('cluster_config')
-        data['nodes'] = self.obd.get_namespace(const.OMS_CE).get_return('get_takeover_config').get_return('servers')
-        data['version'] = self.obd.get_namespace(const.OMS_CE).get_return('get_takeover_config').get_return('version')
+        # Discover in an isolated context. Only update the upgrade wizard after publication.
+        if not (re.fullmatch(r'[A-Za-z][A-Za-z0-9_]{0,30}[A-Za-z0-9]', name)
+                and re.fullmatch(r'[a-zA-Z0-9][a-zA-Z0-9_.-]*', container_name)
+                and (not for_scale_out or re.fullmatch(r'[A-Za-z_][A-Za-z0-9_-]{0,31}', user))
+                and 1 <= port <= 65535):
+            return failure('INVALID_INPUT')
+        try:
+            if for_scale_out:
+                host = str(ipaddress.IPv4Address(host))
+        except ValueError:
+            return failure('INVALID_INPUT')
 
-        cluster_config_yaml_path = ''
-        log.get_logger().info('dump oms config from path: %s' % cluster_config_yaml_path)
-        yaml = YamlLoader()
-        with tempfile.NamedTemporaryFile(delete=False, prefix="oms", suffix="yaml", mode="w", encoding="utf-8") as f:
-            f.write(yaml.dumps(config))
-            cluster_config_yaml_path = f.name
+        obd = self._new_precheck_obd()
+        manager = obd.deploy_manager
+        destination = os.path.join(manager.path, name)
+        if os.path.lexists(destination):
+            return failure('NAME_EXISTS')
+        try:
+            ssh_info = dict(host=host, username=user, port=port,
+                            password=RSAHandler().decrypt_private_key(password) if password else None)
+            ssh_info['password'] = ssh_info['password'] or None
+            repository = obd.repository_manager.get_repository_allow_shadow(const.OMS_CE, '1.0.0')
+            obd.set_repositories([repository])
+            workflows = obd.get_workflows('get_takeover_config')
+            success = obd.run_workflow(workflows, **{repository.name: dict(
+                ssh_info=ssh_info, container_name=container_name, for_scale_out=for_scale_out)})
+            result = obd.get_namespace(repository.name).get_return('get_takeover_config')
+            if not success or (for_scale_out and not result.get_return('scale_out_validated')):
+                code = result.get_return('error_code') if for_scale_out else None
+                return failure(code or 'DISCOVERY_FAILED')
+            config = result.get_return('cluster_config')
+            component = config[const.OMS_CE]
+            # Serialize the identity check and publication across Web workers, including
+            # two requests using different names for the same running containers.
+            with open(os.path.join(obd.home_path, '.oms-takeover.lock'), 'a') as guard:
+                fcntl.flock(guard, fcntl.LOCK_EX)
+                with self._get_precheck_deployment_lock(name):
+                    if os.path.lexists(destination):
+                        return failure('NAME_EXISTS')
+                    if self._oms_already_managed(obd, component):
+                        return failure('ALREADY_MANAGED')
+                    repositories = self._publish_oms_takeover(obd, name, destination, config)
+            if not for_scale_out:
+                self.obd.set_deploy(Deploy(destination, config_parser_manager=manager.config_parser_manager,
+                                           stdio=self.obd.stdio))
+                self.obd.set_repositories(repositories)
+                return dict(success=True, nodes=result.get_return('servers'), version=component['tag'], error='')
+            return dict(success=True, name=name, version=component['tag'])
+        except Exception as exc:
+            # Remote command output and configuration can contain SSH or MetaDB secrets.
+            log.get_logger().error('OMS takeover failed for %s (%s)', name, type(exc).__name__)
+            return failure('TAKEOVER_FAILED')
+        finally:
+            self._close_precheck_clients({'task_obd': obd})
 
-        deploy = self.obd.deploy_manager.create_deploy_config(cluster_name, cluster_config_yaml_path)
-        if not deploy:
-            log.get_logger().error('Failed to create deploy: %s. please check you configuration file' % cluster_name)
-            raise Exception('Failed to create deploy: %s. please check you configuration file' % cluster_name)
-        self.obd.set_deploy(deploy)
-        deploy_config = deploy.deploy_config
-        repositories, _ = self.obd.search_components_from_mirrors_and_install(deploy_config, raise_exception=False)
-        self.obd.repositories = repositories
-        for repository in repositories:
+    @staticmethod
+    def _oms_already_managed(obd, component):
+        def metadata_identity(conf):
+            # Different OceanBase tenants may share both the listener and the RM database name.
+            tenant = str(conf.get('oms_meta_user', '')).partition('@')[2].split('#')[0]
+            return (str(conf.get('oms_meta_host')).lower(), str(conf.get('oms_meta_port')),
+                    conf.get('drc_rm_db'), tenant.lower())
+
+        incoming = component['global']
+        hosts = set(component['servers'])
+        for existing in DeployManager(obd.home_path, stdio=obd.stdio).get_deploy_configs():
+            if existing.deploy_info.status == DeployStatus.STATUS_DESTROYED:
+                continue
+            for key in (const.OMS, const.OMS_CE):
+                cluster = existing.deploy_config.components.get(key)
+                if not cluster:
+                    continue
+                conf = cluster.get_global_conf_with_default()
+                if metadata_identity(conf) == metadata_identity(incoming):
+                    return True
+                for server in cluster.servers:
+                    if server.ip in hosts and cluster.get_server_conf_with_default(server).get(
+                            'container_name', 'oms') == incoming['container_name']:
+                        return True
+        return False
+
+    @staticmethod
+    def _publish_oms_takeover(obd, name, destination, config):
+        manager = obd.deploy_manager
+        # Stage outside cluster/ so deployment listing and task recovery cannot see it.
+        with tempfile.TemporaryDirectory(dir=obd.home_path, prefix='.oms-takeover-') as stage:
+            directory = os.path.join(stage, name)
+            os.mkdir(directory, 0o700)
+            path = Deploy.get_deploy_yaml_path(directory)
+            with open(path, 'x', encoding='utf-8', opener=lambda p, flags: os.open(p, flags, 0o600)) as out:
+                out.write(YamlLoader().dumps(config))
+            deploy = Deploy(directory, config_parser_manager=manager.config_parser_manager, stdio=obd.stdio)
+            obd.set_deploy(deploy)
+            repositories, _ = obd.search_components_from_mirrors_and_install(deploy.deploy_config, raise_exception=False)
+            if len(repositories) != 1 or repositories[0].name != const.OMS_CE or not repositories[0].hash:
+                raise OmsScaleOutError('Cannot resolve the running OMS image.')
+            repository = repositories[0]
             deploy.use_model(repository.name, repository, False)
-        repository = repositories[0]
-        self.obd.deploy.deploy_info.components[const.OMS_CE]['md5'] = repository.md5
-        self.obd.deploy.deploy_info.status = DeployStatus.STATUS_RUNNING
-        self.obd.deploy.dump_deploy_info()
-        data['success'] = True
-        return data
+            deploy.deploy_info.components[repository.name]['md5'] = repository.md5
+            deploy.deploy_info.status = DeployStatus.STATUS_RUNNING
+            deploy.deploy_config.set_dumpable()
+            if not deploy.deploy_config.dump() or not deploy.dump_deploy_info():
+                raise OmsScaleOutError('Cannot persist OMS deployment.')
+            obd.lock_manager.deploy_ex_lock(name)
+            if os.path.lexists(destination):
+                raise OmsScaleOutError('Deployment already exists.')
+            os.rename(directory, destination)
+            return repositories
 
     def display(self):
         workflows = self.obd.get_workflows('display')

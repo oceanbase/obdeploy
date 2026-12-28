@@ -1129,6 +1129,110 @@ declare namespace API {
     /** Success */
     success?: boolean;
   };
+  type OmsScaleOutRegion = {
+    cm_location: number;
+    cm_region: string;
+    cm_region_cn?: string;
+    cm_url: string;
+    cm_is_default?: boolean;
+    cm_nodes: string[];
+    drc_cm_heartbeat_db?: string;
+    health_tls_server_name?: string;
+    health_ca_file?: string;
+  };
+
+  type OmsScaleOutContext = {
+    can_start?: boolean;
+    reason?: string;
+    reason_code?: string;
+    component: string;
+    topology_version: string;
+    regions: OmsScaleOutRegion[];
+    operation_id?: string;
+  };
+
+  type OmsScaleOutCheck = {
+    name: string;
+    cm_location?: number;
+    target_ip?: string;
+    result: 'PASSED' | 'FAILED';
+    message?: string;
+    message_code?: string;
+    detail?: string;
+    maintenance_required?: boolean;
+  };
+
+  type OmsScaleOutPrecheck = {
+    result: 'SUCCESS' | 'FAILED';
+    topology_digest: string;
+    operation: Record<string, any>;
+    checks: OmsScaleOutCheck[];
+    target_topology: OmsScaleOutRegion[];
+  };
+
+  type OmsScaleOutRegionResult = {
+    events?: { at: number; code: string; message?: string }[];
+    last_probe_at?: number;
+    probe?: string;
+    cm_location: number;
+    target_ip: string;
+    source_ip?: string;
+    phase: string;
+    result: 'SUCCESS' | 'FAILED' | 'RUNNING';
+    error?: string;
+    scheduling?: string;
+    disposition?: 'RETAINED' | 'DISCARDED';
+    checks?: OmsScaleOutCheck[];
+  };
+
+  type OmsScaleOutOperation = {
+    created_at?: number;
+    updated_at?: number;
+    operation_id: string;
+    request_id: string;
+    component: string;
+    mode: 'add_nodes' | 'add_region';
+    status: 'RUNNING' | 'WAITING' | 'SUCCESS' | 'FAILED' | 'PARTIALLY_COMPLETED';
+    revision: number;
+    commit_state: string;
+    regions: OmsScaleOutRegionResult[];
+    baseline_topology: OmsScaleOutRegion[];
+    old_topology?: OmsScaleOutRegion[];
+    final_topology?: OmsScaleOutRegion[];
+    final_topology_digest?: string;
+    allowed_actions?: ('resume' | 'close')[];
+    runtime_kwargs?: {
+      target_topology?: OmsScaleOutRegion[];
+      target_locations?: number[];
+      source_identity?: Record<string, any>;
+      metadata?: Record<string, any>;
+      init_execution?: Record<string, any> | null;
+    };
+    change_ref?: string;
+  };
+
+  type OmsScaleOutClosePreview = {
+    operation_id: string;
+    revision: number;
+    final_topology: OmsScaleOutRegion[];
+    final_topology_digest: string;
+  };
+
+  type OmsScaleOutStartRequest = {
+    check_id?: string;
+    topology_version?: string;
+    spec: Record<string, any>;
+  };
+
+  type OmsScaleOutCloseBase = {
+    expected_revision: number;
+    keep_regions: number[];
+  };
+
+  type OmsScaleOutCloseRequest = OmsScaleOutCloseBase & {
+    final_topology_digest: string;
+    change_ref: string;
+  };
 
   type OceanBase = {
     /** Component oceanbase component name,ex:oceanbase-ce,oceanbase */

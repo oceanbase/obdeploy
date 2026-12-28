@@ -1,0 +1,246 @@
+.page {
+  min-height: 100vh;
+  padding: 170px 16px 88px;
+  background: #f5f8ff;
+}
+
+.content {
+  max-width: 1040px;
+  margin: 0 auto;
+}
+
+.cards {
+  display: grid;
+  gap: 16px;
+  grid-template-columns: minmax(0, 1fr);
+
+  :global(.ant-table-cell) {
+    overflow-wrap: anywhere;
+  }
+}
+
+.deploySelect {
+  width: 400px;
+  max-width: 100%;
+}
+
+.modeRow {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 24px;
+}
+
+.hint {
+  margin: 16px 0 8px;
+  color: #5c6b8a;
+}
+
+.regionFields {
+  display: grid;
+  grid-template-columns: repeat(6, minmax(0, 1fr));
+  gap: 16px 24px;
+
+  label {
+    display: grid;
+    grid-column: span 2;
+    gap: 8px;
+  }
+
+  .halfField {
+    grid-column: span 3;
+  }
+
+  .pathField {
+    grid-column: span 4;
+  }
+}
+
+.alertContent,
+.topologyTable,
+.footerAction {
+  margin-top: 16px;
+}
+
+.modalContent {
+  width: 100%;
+  overflow-wrap: anywhere;
+}
+
+.topologyDetails {
+  display: grid;
+  gap: 16px;
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.sourceRow {
+  margin-bottom: 16px;
+}
+
+.takeoverFields {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 280px), 1fr));
+  column-gap: 24px;
+  margin-top: 20px;
+}
+
+.taskBar,
+.sync,
+.logTitle {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 16px;
+  font-variant-numeric: tabular-nums;
+}
+
+.taskBar {
+  margin-bottom: 16px;
+  overflow-wrap: anywhere;
+  > strong { font-size: 16px; }
+}
+
+.sync,
+.logTitle > span,
+.progress .taskBar {
+  color: #526584;
+  font-size: 13px;
+}
+
+.progress {
+  padding-top: 16px;
+  border-top: 1px solid #e2e8f3;
+
+  h3 {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    margin: 0 0 8px;
+    font-size: 20px;
+    font-weight: 600;
+
+    i {
+      width: 18px;
+      height: 18px;
+      flex: none;
+      border: 2px solid currentColor;
+      border-right-color: transparent;
+      border-radius: 50%;
+      animation: rotateProbe 1s linear infinite;
+      @media (prefers-reduced-motion: reduce) { animation: none; }
+    }
+  }
+
+  b { color: #132342; }
+  .running { color: #1559df; }
+  .failure, .nodeError { color: #c13036; }
+  .warning { color: #995700; }
+  .success { color: #008261; }
+}
+
+@keyframes rotateProbe {
+  to { transform: rotate(360deg); }
+}
+
+.phases {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  padding: 0;
+  margin: 24px 0;
+  color: #5c6b8a;
+  list-style: none;
+
+  li {
+    position: relative;
+    text-align: center;
+    overflow-wrap: anywhere;
+
+    > span {
+      position: relative;
+      z-index: 1;
+      display: block;
+      width: 26px;
+      line-height: 26px;
+      margin: 0 auto 6px;
+      background: #f0f4fa;
+      border-radius: 50%;
+      box-shadow: 0 0 0 4px #fff;
+    }
+
+    &:not(:last-child)::after {
+      position: absolute;
+      top: 12px;
+      left: 50%;
+      width: 100%;
+      height: 2px;
+      background: #e2e8f3;
+      content: '';
+    }
+  }
+
+  .done {
+    > span { color: #008261; background: #def7ef; }
+    &:not(:last-child)::after { background: #92ddcc; }
+  }
+  .active, .failed {
+    color: #1559df;
+    font-weight: 600;
+    > span { background: #eef4ff; outline: 1px solid currentColor; }
+  }
+  .failed {
+    color: #c13036;
+    > span { background: #ffeded; }
+  }
+
+  @media (max-width: 600px) {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    li {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      > span { margin: 0; }
+      &::after { display: none; }
+    }
+  }
+}
+
+.logs {
+  padding: 10px 16px;
+  margin: 10px 0 16px;
+  font-size: 13px;
+  background: #f6f8fc;
+  border-radius: 6px;
+  overflow-wrap: anywhere;
+
+  > div {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 2px 16px;
+    padding: 4px 0;
+  }
+  time {
+    font-variant-numeric: tabular-nums;
+    color: #526584;
+  }
+}
+
+.node,
+.taskDetails,
+.contextDetails {
+  overflow-wrap: anywhere;
+  > summary {
+    padding: 8px 0;
+    cursor: pointer;
+    color: #1559df;
+  }
+}
+
+.node { border-top: 1px solid #e2e8f3; }
+.contextDetails {
+  background: #fff;
+  border-radius: 8px;
+  padding: 8px 24px;
+}

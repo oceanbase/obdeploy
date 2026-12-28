@@ -22,6 +22,7 @@ import sys
 import tempfile
 import getpass
 import hashlib
+import ipaddress
 from copy import deepcopy
 from enum import Enum
 from datetime import datetime
@@ -483,6 +484,10 @@ class DefaultConfigParser(ConfigParser):
     @classmethod
     def _from_cluster_config(cls, conf, cluster_config):
         conf['servers'] = []
+        if cluster_config.comp_type != 'rpm':
+            conf['type'] = cluster_config.comp_type
+        if cluster_config.image_name != 'None':
+            conf['image_name'] = cluster_config.image_name
         for server in cluster_config.servers:
             if server.name == server.ip:
                 conf['servers'].append(server.name)
@@ -539,7 +544,7 @@ class ClusterConfig(object):
         self._unprocessed_server_conf = {}
         self._environments = None
         self._origin_environments = {}
-        self._inner_config = {}
+        self._inner_config = ComponentInnerConfig(name, {})
         self._base_dir = ''
         servers = list(servers)
         self.servers = servers
@@ -596,13 +601,18 @@ class ClusterConfig(object):
         return True
 
     def __deepcopy__(self, memo):
-        cluster_config = self.__class__(deepcopy(self.servers), self.name, self.version, self.tag, self.release, self.package_hash, self.image_name, self.parser)
+        cluster_config = self.__class__(deepcopy(self.servers, memo), self.name, self.version, self.tag,
+                                        self.release, self.package_hash, self.comp_type,
+                                        self.image_name, self.parser)
         copy_attrs = ['origin_tag', 'origin_version', 'origin_package_hash', 'parser', 'added_servers']
-        deepcopy_attrs = ['_temp_conf', '_all_default_conf', '_default_conf', '_global_conf', '_server_conf', '_cache_server', '_original_global_conf', '_depends', '_original_servers', '_inner_config']
+        memo[id(self)] = cluster_config
+        deepcopy_attrs = ['_temp_conf', '_all_default_conf', '_default_conf', '_global_conf', '_server_conf', '_cache_server', '_original_global_conf', '_unprocessed_global_conf', '_unprocessed_server_conf', '_depends', '_original_servers', '_inner_config']
         for attr in copy_attrs:
             setattr(cluster_config, attr, getattr(self, attr))
         for attr in deepcopy_attrs:
             setattr(cluster_config, attr, deepcopy(getattr(self, attr)))
+        cluster_config._deploy_config = self._deploy_config
+        cluster_config._base_dir = self._base_dir
         return cluster_config
 
     def set_deploy_config(self, _deploy_config):
@@ -828,12 +838,13 @@ class ClusterConfig(object):
         return items
 
     def get_server_conf_with_default(self, server):
-        if server not in self._server_conf:
-            return None
-        config = deepcopy(self._all_default_conf)
         server_config = self.get_server_conf(server)
-        if server_config:
-            config.update(server_config)
+        if server_config is None:
+            return None
+        # get_server_conf formats configured values. Optional defaults can be
+        # sentinels such as an empty URL or port and must be returned as declared.
+        config = deepcopy(self._all_default_conf)
+        config.update(server_config)
         return config
 
     def get_need_redeploy_items(self, server):
@@ -958,8 +969,9 @@ class ClusterConfig(object):
     def add_server_conf(self, server, conf):
         if server not in self.servers:
             self.servers.append(server)
-        if server not in self._original_servers:
-            self._original_servers.append(server)
+        if not isinstance(server, str):
+            if server not in self._original_servers:
+                self._original_servers.append(server)
         self._server_conf[server] = conf
         self._cache_server[server] = None
 
@@ -1196,6 +1208,15 @@ class ObserverIdentity(object):
     def management_ip(cls, cluster_config, server=None):
         return cls._server(cluster_config, server).ip
 
+    @staticmethod
+    def _same_ip(left, right):
+        if left == right:
+            return True
+        try:
+            return ipaddress.ip_address(str(left)) == ipaddress.ip_address(str(right))
+        except ValueError:
+            return False
+
     @classmethod
     def identity_ip(cls, cluster_config, server=None):
         marker = cls.marker(cluster_config)
@@ -1270,6 +1291,10 @@ class ObserverIdentity(object):
         server_config = cluster_config.get_server_conf(server)
         explicit_local_ip = server_config.get('local_ip')
         legacy_loopback = explicit_local_ip == const.OBSERVER_LOOPBACK_IP
+        # With automatic loopback disabled, bootstrap uses the servers address.
+        use_management_ip = not legacy_loopback and not const.ENABLE_STANDALONE_CHANGE_IP
+        if use_management_ip and (not explicit_local_ip or cls._same_ip(explicit_local_ip, server.ip)):
+            return None
         status = getattr(plugin_context, 'deploy_status', None)
         is_first_start = getattr(status, 'value', status) == DeployStatus.STATUS_DEPLOYED.value
         supports_loopback = cluster_config.version is not None and \
@@ -1283,6 +1308,10 @@ class ObserverIdentity(object):
             # deployments.  Existing observer state without that marker must
             # therefore retain historical real-IP semantics.
             return None
+        if use_management_ip:
+            raise ObserverIdentityError(
+                'standalone local_ip %s conflicts with servers address %s. Omit local_ip or set it to %s.' % (
+                    explicit_local_ip, server.ip, server.ip))
         if server_config.get('devname'):
             raise ObserverIdentityError('devname cannot be used with standalone loopback identity')
         if explicit_local_ip and explicit_local_ip != const.OBSERVER_LOOPBACK_IP:
@@ -2230,6 +2259,17 @@ class Deploy(object):
         return self._info
 
     def _load_deploy_config(self, path):
+        import oms_config_transaction as transaction
+        with transaction.consistent_snapshot(self.config_dir):
+            config = self._read_deploy_config(path)
+            if path == self.get_deploy_yaml_path(self.config_dir) and any(name in config.components for name in const.COMPS_OMS):
+                config.oms_snapshot = {
+                    name: transaction.digest(transaction.read_bytes(os.path.join(self.config_dir, name)))
+                    for name in transaction.FILES[:2]
+                }
+            return config
+
+    def _read_deploy_config(self, path):
         yaml_loader = YamlLoader(stdio=self.stdio)
         inner_config = InnerConfig(self.get_inner_config_path(self.config_dir), yaml_loader=yaml_loader)
         deploy_config = DeployConfig(path, yaml_loader=yaml_loader, inner_config=inner_config, config_parser_manager=self.config_parser_manager, config_encrypted=self._config_encrypted, stdio=self.stdio)
@@ -2294,15 +2334,14 @@ class Deploy(object):
         path = self.get_deploy_file_path(self.config_dir)
         self.stdio and getattr(self.stdio, 'verbose', print)('dump deploy info to %s' % path)
         try:
-            with open(path, 'w') as f:
-                data = {
-                    'name': self.deploy_info.name,
-                    'components': self.deploy_info.components,
-                    'status': self.deploy_info.status.name,
-                    'config_status': self.deploy_info.config_status.name,
-                    'create_date': self.deploy_info.create_date,
-                }
-                yaml.dump(data, f)
+            data = {
+                'name': self.deploy_info.name,
+                'components': self.deploy_info.components,
+                'status': self.deploy_info.status.name,
+                'config_status': self.deploy_info.config_status.name,
+                'create_date': self.deploy_info.create_date,
+            }
+            self.write_metadata(path, data)
             return True
         except:
             self.stdio and getattr(self.stdio, 'exception', print)('dump deploy info to %s failed' % path)
@@ -2326,13 +2365,26 @@ class Deploy(object):
         self.deploy_info.config_status = old
         return False
 
+    @staticmethod
+    def write_metadata(path, data):
+        # A killed controller must leave either the old or the new checkpoint readable.
+        tmp = tempfile.NamedTemporaryFile(dir=os.path.dirname(path), delete=False)
+        try:
+            with tmp:
+                yaml.dump(data, tmp)
+                tmp.flush()
+                os.fsync(tmp.fileno())
+            os.replace(tmp.name, path)
+        finally:
+            if os.path.exists(tmp.name):
+                os.unlink(tmp.name)
+
     def _dump_upgrade_meta_data(self):
         path = self.get_upgrade_meta_path(self.config_dir)
         self.stdio and getattr(self.stdio, 'verbose', print)('dump upgrade meta data to %s' % path)
         try:
             if self._uprade_meta:
-                with open(path, 'wb') as f:
-                    yaml.dump(self._uprade_meta, f)
+                self.write_metadata(path, self._uprade_meta)
             else:
                 FileUtil.rm(path, self.stdio)
             return True

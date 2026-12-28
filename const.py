@@ -77,6 +77,10 @@ COMP_OB_SEEKDB = 'seekdb'
 COMPS_OB = [COMP_OB, COMP_OB_CE, COMP_OB_STANDALONE] + COMPS_OB_AI
 # Editions whose RPM includes obshell and is managed by the obshell workflows.
 COMPS_OBSHELL = [COMP_OB_CE, COMP_OB_STANDALONE] + COMPS_OB_AI_CE
+# Keep automatic loopback bootstrap and change-ip disabled until dependent
+# components support standalone loopback addresses.
+ENABLE_STANDALONE_CHANGE_IP = False
+
 # Standalone observer identity.  The management address remains the address in
 # ServerConfig.ip; only observer's self-registration address uses loopback.
 OB_STANDALONE_LOOPBACK_MIN_VERSION = '4.4.2.3'

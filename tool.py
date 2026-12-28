@@ -1785,6 +1785,25 @@ def docker_run_sudo_prefix(client):
         prefix = ''
     return prefix
 
+
+def docker_container_info(client, prefix, name, expected=None):
+    """Return ID and state, {} if absent, or None on query failure or identity change."""
+    from shlex import quote
+
+    name_filter = quote('name=^/?%s$' % re.escape(name))
+    result = client.execute_command(
+        '%sdocker ps -a --no-trunc --filter %s --format "{{.ID}} {{.State}}"' % (prefix, name_filter))
+    if not result:
+        return None
+    fields = result.stdout.split()
+    if fields and (len(fields) != 2 or not re.fullmatch(r'[0-9a-f]{64}', fields[0])):
+        return None
+    container = {'ID': fields[0], 'State': fields[1]} if fields else {}
+    if expected is not None and expected.get('ID') != container.get('ID'):
+        return None
+    return container
+
+
 def docker_compose_run_sudo_prefix(client):
     if not client.execute_command('docker compose ls >/dev/null 2>&1'):
         prefix = 'sudo '

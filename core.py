@@ -16,6 +16,7 @@
 from __future__ import absolute_import, division, print_function
 
 import getpass
+import json
 import errno
 import re
 import os
@@ -37,6 +38,7 @@ from _mirror import MirrorRepositoryManager, PackageInfo, _NO_LSE
 from _plugin import PluginManager, PluginType, InstallPlugin, PluginContextNamespace
 from _deploy import DeployManager, DeployStatus, DeployConfig, DeployConfigStatus, Deploy, ClusterStatus, InnerConfig, \
     ObserverIdentity, ObserverIdentityError
+from _jre import JreUpgrade, JreError, inherit_runtime
 from _change_ip import ChangeIpError, DeploymentAddressChanger
 from _readiness import check_cluster_readiness
 from _workflow import WorkflowManager, Workflows, SubWorkflowTemplate, SubWorkflows
@@ -1271,6 +1273,9 @@ class ObdHome(object):
         return ret
 
     def change_cluster_ip(self, name, old_ip, new_ip, dry_run=False, need_confirm=True):
+        if not const.ENABLE_STANDALONE_CHANGE_IP:
+            self._call_stdio('error', 'Standalone change-ip is disabled.')
+            return False
         self._call_stdio('verbose', 'Get Deploy by name')
         deploy = self.deploy_manager.get_deploy_config(name)
         if not deploy:
@@ -2509,6 +2514,8 @@ class ObdHome(object):
         install_plugin = install_plugins[repository]
         check_file_map = install_plugin.file_map(repository)
         requirement_map = install_plugin.requirement_map(repository)
+        if not inherit_runtime(self, repository, requirement_map):
+            return False
         ret = self.call_plugin(install_repo_plugin, repository, obd_home=self.home_path, install_repository=repository,
                                install_plugin=install_plugin, check_repository=repository,
                                check_file_map=check_file_map, requirement_map=requirement_map,
@@ -2550,6 +2557,8 @@ class ObdHome(object):
             check_file_map = check_file_maps[repository] = install_plugin.file_map(repository)
 
             requirement_map = install_plugin.requirement_map(repository)
+            if not inherit_runtime(self, repository, requirement_map):
+                return False
             target_servers = cluster_config.added_servers if cluster_config.added_servers else None
             ret = self.call_plugin(install_repo_plugin, repository, obd_home=self.home_path, install_repository=repository,
                                    install_plugin=install_plugin, check_repository=repository, check_file_map=check_file_map,
@@ -2597,14 +2606,28 @@ class ObdHome(object):
     def scale_out(self, name):
         self._call_stdio('verbose', 'Get Deploy by name')
         config_path = getattr(self.options, 'config', '')
-        if not config_path:
+        action_requested = any([
+            getattr(self.options, 'status', None),
+            getattr(self.options, 'resume', None),
+            getattr(self.options, 'close_preview', None),
+            getattr(self.options, 'close', None),
+        ])
+        if action_requested and config_path:
+            self._call_stdio('error', 'OMS scale-out actions do not accept --config.')
+            return False
+        if not config_path and not action_requested:
             self._call_stdio('error', 'Additional config is required.')
             return False
         deploy = self.deploy_manager.get_deploy_config(name)
-        self.set_deploy(deploy)
         if not deploy:
+            self.set_deploy(None)
             self._call_stdio('error', 'No such deploy: %s.' % name)
             return False
+        self.set_deploy(deploy)
+        if action_requested:
+            repositories = self.load_local_repositories(deploy.deploy_info)
+            self.set_repositories(repositories)
+            self.search_param_plugin_and_apply(repositories, deploy.deploy_config)
 
         deploy_info = deploy.deploy_info
         self._call_stdio('verbose', 'Deploy status judge')
@@ -2615,6 +2638,39 @@ class ObdHome(object):
         if deploy_info.config_status != DeployConfigStatus.UNCHNAGE:
             self._call_stdio('error', 'Deploy %s.%s' % (deploy_info.config_status.value, deploy.effect_tip()))
             return False
+
+        precheck_only = bool(getattr(self.options, 'precheck_only', False))
+        component_name = self.find_managed_oms_component(deploy, required=precheck_only or action_requested)
+        if precheck_only:
+            try:
+                with FileUtil.open(config_path, 'rb') as additional_config:
+                    additional_data = self.deploy.deploy_config.yaml_loader.load(additional_config)
+            except Exception:
+                self._call_stdio('exception', 'Failed to load additional config: %s' % config_path)
+                return False
+            if component_name not in (additional_data or {}):
+                self._call_stdio('error', 'Additional config must contain %s.' % component_name)
+                return False
+            return bool(self.handle_oms_scale_out(
+                name, component_name, additional_data[component_name], True
+            ))
+
+        if getattr(self.options, 'status', None) or getattr(self.options, 'resume', None) or \
+                getattr(self.options, 'close_preview', None) or getattr(self.options, 'close', None):
+            if not self.handle_oms_scale_out_action(name):
+                return False
+            return True
+
+        try:
+            with FileUtil.open(config_path, 'rb') as additional_config:
+                additional_data = self.deploy.deploy_config.yaml_loader.load(additional_config)
+        except Exception as e:
+            self._call_stdio('exception', 'Failed to load additional config: %s' % config_path)
+            return False
+        if component_name in additional_data:
+            coordinator = self.get_oms_scale_out_coordinator(name)
+            with coordinator.deploy_lock():
+                return self.handle_oms_scale_out(name, component_name, additional_data[component_name], False)
 
         all_repositories = self.load_local_repositories(deploy_info)
         self.set_repositories(all_repositories)
@@ -2684,6 +2740,114 @@ class ObdHome(object):
 
         self._call_stdio('print', FormatText.success('Execute ` obd cluster display %s ` to view the cluster status' % name))
         return True
+
+    def handle_oms_scale_out_action(self, name):
+        from oms_scale_out import OmsScaleOutCoordinator, ConflictError, OmsScaleOutError
+        coordinator = self.get_oms_scale_out_coordinator(name)
+        try:
+            status_id = getattr(self.options, 'status', None)
+            resume_id = getattr(self.options, 'resume', None)
+            preview_id = getattr(self.options, 'close_preview', None)
+            close_id = getattr(self.options, 'close', None)
+            if status_id:
+                result = coordinator.get_status(status_id)
+            elif resume_id:
+                result = coordinator.resume(resume_id, self.options.expected_revision)
+            elif preview_id:
+                keep_regions = self._parse_scale_out_regions(self.options.keep_regions)
+                result = coordinator.close_preview(preview_id, self.options.expected_revision, keep_regions)
+            else:
+                keep_regions = self._parse_scale_out_regions(self.options.keep_regions)
+                result = coordinator.close(
+                    close_id, self.options.expected_revision, keep_regions,
+                    self.options.final_topology_digest, self.options.change_ref
+                )
+            self._call_stdio('print', json.dumps(coordinator.sanitize_operation(result), ensure_ascii=False, indent=2))
+            return bool(preview_id) or result.get('status') in ('SUCCESS', 'PARTIALLY_COMPLETED')
+        except (OmsScaleOutError, ConflictError) as e:
+            self._call_stdio('error', str(e))
+            return False
+
+    def get_oms_scale_out_coordinator(self, name):
+        from oms_scale_out import OmsScaleOutCoordinator
+        deploy = self.deploy_manager.get_deploy_config(name)
+        if not deploy:
+            self._call_stdio('error', 'No such deploy: %s.' % name)
+            raise ValueError(name)
+        self.set_deploy(deploy)
+        repositories = self.load_local_repositories(deploy.deploy_info)
+        self.set_repositories(repositories)
+        self.search_param_plugin_and_apply(repositories, deploy.deploy_config)
+        return OmsScaleOutCoordinator(self, deploy, self.find_managed_oms_component(deploy))
+
+    def find_managed_oms_component(self, deploy, required=True):
+        from const import COMPS_OMS
+        for component_name in COMPS_OMS:
+            cluster_config = deploy.deploy_config.components.get(component_name)
+            if cluster_config and cluster_config.docker_install:
+                return component_name
+        if required:
+            raise ValueError('Deployment %s has no managed OMS Docker component.' % deploy.name)
+        return None
+
+    def _parse_scale_out_regions(self, value):
+        if not value:
+            return []
+        return [int(item.strip()) for item in value.split(',') if item.strip()]
+
+    def handle_oms_scale_out(self, name, component_name, additional_data, precheck_only):
+        from oms_scale_out import OmsScaleOutCoordinator, ConflictError, OperationPending, OmsScaleOutError, operation_targets
+        coordinator = self.get_oms_scale_out_coordinator(name)
+        spec = {component_name: additional_data}
+        try:
+            request_result = coordinator.inspect_request(spec, precheck_only=precheck_only)
+            if precheck_only:
+                _, normalized, precheck_topology, _, _, _ = request_result
+                result = coordinator.precheck(precheck_topology, normalized)
+                self._call_stdio('print', json.dumps(coordinator.sanitize_operation(result), ensure_ascii=False, indent=2))
+                return result.get('result') == 'SUCCESS'
+            else:
+                operation, normalized, old_topology, target_topology, digest, operation_spec = request_result
+            if operation:
+                if operation.get('status') == 'SUCCESS' and operation.get('commit_state') == 'READY_TO_COMMIT':
+                    operation = coordinator.complete(operation['operation_id'])
+                elif operation.get('commit_state') == 'COMMITTED':
+                    if operation.get('status') == 'SUCCESS':
+                        coordinator.repair_committed_topology(operation)
+                    operation = coordinator.get_status(operation['operation_id'])
+                self._call_stdio('print', json.dumps(coordinator.sanitize_operation(operation), ensure_ascii=False, indent=2))
+                return operation.get('status') == 'SUCCESS'
+            timeout = getattr(self.options, 'scale_out_timeout', 3600)
+            targets = operation_targets(target_topology, normalized['operation'])
+            precheck = coordinator.precheck(target_topology, normalized)
+            if precheck['result'] != 'SUCCESS':
+                self._call_stdio('print', json.dumps(coordinator.sanitize_operation(precheck), ensure_ascii=False, indent=2))
+                return False
+            operation = coordinator.start(
+                old_topology, target_topology,
+                normalized['operation'], digest,
+                timeout,
+                runtime_kwargs={
+                    'target_topology': target_topology,
+                    'target_locations': [item['cm_location'] for item in targets],
+                    'node_configs': normalized.get('node_configs', {}),
+                }
+            )
+            operation_id = operation['operation_id']
+            coordinator.run_pending(operation_id)
+            operation = coordinator.load_operation(operation_id)
+            if operation and operation.get('status') == 'SUCCESS':
+                operation = coordinator.complete(operation_id)
+                self._call_stdio('print', json.dumps(operation, ensure_ascii=False, indent=2))
+                return True
+            self._call_stdio('print', json.dumps(coordinator.sanitize_operation(operation), ensure_ascii=False, indent=2))
+            return False
+        except OperationPending as e:
+            self._call_stdio('error', '%s (operation_id: %s)' % (str(e), e.operation_id))
+            return False
+        except (OmsScaleOutError, ConflictError) as e:
+            self._call_stdio('error', str(e))
+            return False
 
     def add_components(self, name, need_confirm=False):
         self._call_stdio('verbose', 'Get Deploy by name')
@@ -4783,6 +4947,18 @@ class ObdHome(object):
             deploy.update_component_repository(dest_repository)
         return True
 
+    def upgrade_jre(self, name):
+        deploy = self.deploy_manager.get_deploy_config(name)
+        if not deploy:
+            self._call_stdio('error', 'No such deploy: %s.' % name)
+            return False
+        self.set_deploy(deploy)
+        try:
+            return JreUpgrade(self, deploy).run(self.options)
+        except JreError as error:
+            self._call_stdio('error', str(error))
+            return False
+
     def upgrade_cluster(self, name, upgrade_mode, comp_kwargs=None, web=False):
         self._call_stdio('verbose', 'Get Deploy by name')
         deploy = self.deploy_manager.get_deploy_config(name)
@@ -4792,6 +4968,10 @@ class ObdHome(object):
             return False
 
         deploy_info = deploy.deploy_info
+        if deploy_info.status == DeployStatus.STATUS_UPRADEING and (deploy.upgrade_ctx or {}).get('operation') == 'jre':
+            self._call_stdio('error', 'Run obd cluster upgrade %s -c %s --dep %s --resume to finish the JRE operation.'
+                             % (name, deploy.upgrading_component, const.COMP_JRE))
+            return False
         self._call_stdio('verbose', 'Deploy status judge')
         if deploy_info.status not in [DeployStatus.STATUS_UPRADEING, DeployStatus.STATUS_RUNNING]:
             self._call_stdio('error', 'Deploy "%s" is %s' % (name, deploy_info.status.value))
@@ -4819,9 +4999,31 @@ class ObdHome(object):
             if not self.run_workflow(workflows, no_found_act='ignore'):
                 return False
 
-        if deploy_info.status == DeployStatus.STATUS_RUNNING:
-            component = getattr(self.options, 'component')
-            version = getattr(self.options, 'version') or getattr(self.options, 'tag')
+        requested_component = getattr(self.options, 'component', None)
+        requested_version = getattr(self.options, 'version', None) or getattr(self.options, 'tag', None)
+        previous_grafana_target = None
+        if deploy_info.status == DeployStatus.STATUS_UPRADEING and deploy.upgrading_component == 'grafana':
+            previous = deploy.upgrade_ctx
+            previous_route = previous['upgrade_repositories']
+            if (previous['index'] == 1 and not previous['route']
+                    and [str(item['version']) for item in previous_route] == ['7.5.17', '13.3.2']):
+                target = previous_route[-1]
+                if (requested_component not in (None, '', 'grafana')
+                        or requested_version not in (None, '', target['version'])):
+                    self._call_stdio('error', 'Resume the pending Grafana 13.3.2 upgrade before changing the target.')
+                    return False
+                previous_grafana_target = self.repository_manager.get_repository(
+                    'grafana', target['version'], package_hash=target['hash'])
+                if previous_grafana_target is None:
+                    self._call_stdio('error', 'The previously selected Grafana package is missing. Import package %s.', target['hash'])
+                    return False
+                # The old OBD failed before calling a Grafana upgrade plugin.
+                # Recompute the route with the same target package. Keep the
+                # saved attempt until the new route is ready and confirmed.
+                requested_component, requested_version = 'grafana', target['version']
+
+        if deploy_info.status == DeployStatus.STATUS_RUNNING or previous_grafana_target is not None:
+            component, version = requested_component, requested_version
             image_name = getattr(self.options, 'image_name')
             usable = getattr(self.options, 'usable', '')
             disable = getattr(self.options, 'disable', '')
@@ -4874,7 +5076,10 @@ class ObdHome(object):
                 pkgs = []
 
             else:
-                images = self.search_images(component, version=version, disable=disable, usable=usable)
+                if previous_grafana_target is None:
+                    images = self.search_images(component, version=version, disable=disable, usable=usable)
+                else:
+                    images = [previous_grafana_target]
                 if not images:
                     self._call_stdio('error', 'No such package %s-%s' % (component, version))
                     return False
@@ -5048,7 +5253,11 @@ class ObdHome(object):
                 ],
                 'index': 1
             }
-            deploy.start_upgrade(component, **upgrade_ctx)
+            if previous_grafana_target is not None:
+                if not deploy.update_upgrade_ctx(**upgrade_ctx):
+                    return False
+            elif not deploy.start_upgrade(component, **upgrade_ctx):
+                return False
         else:
             component = deploy.upgrading_component
             if component in const.COMPS_OBLOGSERVICE:
@@ -5100,7 +5309,15 @@ class ObdHome(object):
                 "upgrade_mode": upgrade_mode,
                 "comp_kwargs": comp_kwargs,
             }}
-            ret = self.run_workflow(upgrade_workflows, repositories=[repository], **component_kwargs)
+            try:
+                ret = self.run_workflow(upgrade_workflows, repositories=[repository], **component_kwargs)
+            except KeyboardInterrupt:
+                if upgrade_ctx.pop('source_restored', False):
+                    deploy.stop_upgrade()
+                raise
+            if not ret and upgrade_ctx.pop('source_restored', False):
+                deploy.stop_upgrade()
+                return False
             deploy.update_upgrade_ctx(**upgrade_ctx)
             if not ret:
                 return False

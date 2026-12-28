@@ -1,5 +1,6 @@
-import { getLocale, history } from '@umijs/max';
+import { getLocale, history, useLocation } from '@umijs/max';
 import { intl } from '@/utils/intl';
+import { getWizardRoute } from '@/utils/wizardRoute';
 import NP from 'number-precision';
 import videojs from 'video.js';
 import 'video.js/dist/video-js.css';
@@ -8,7 +9,6 @@ import { Button } from 'antd';
 
 import EnStyles from './Obdeploy/indexEn.less';
 import ZhStyles from './Obdeploy/indexZh.less';
-import { getTailPath } from '@/utils/helper';
 
 const locale = getLocale();
 const styles = locale === 'zh-CN' ? ZhStyles : EnStyles;
@@ -45,8 +45,7 @@ export default function IndexPage() {
     };
   }, []);
 
-  const taiPath = getTailPath();
-  const isUpgrade = taiPath.includes('update');
+  const { isUpgrade } = getWizardRoute(useLocation());
 
   return (
     <div className={styles.videoContainer}>

@@ -87,6 +87,7 @@ export default function DeployConfig({
     tableData,
     setTableData,
     setNeedDestroy,
+    setSiteUrlEdited,
   } = useModel('ocpInstallData');
 
   const {
@@ -545,6 +546,7 @@ export default function DeployConfig({
 
   const prevStep = () => {
     setOcpConfigData({});
+    setSiteUrlEdited(undefined);
     setErrorVisible(false);
     setErrorsList([]);
     setObVersionInfo(undefined);

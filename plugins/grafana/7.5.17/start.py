@@ -21,6 +21,9 @@ import tempfile
 import time
 from tool import YamlLoader, NetUtil
 from ruamel.yaml.comments import CommentedMap
+from _rpm import Version
+from shlex import quote
+from grafana_upgrade_config import ALERT_UPGRADE_ENV_VARS, DATABASE_ENV_VARS
 from io import BytesIO
 
 if sys.version_info.major == 2:
@@ -183,6 +186,12 @@ def start(plugin_context, *args, **kwargs):
         'security.admin_password': 'login_password',
         'log.file.max_days': 'log_max_days',
     }
+    isolated = kwargs.get('grafana_upgrade_isolated', False)
+    target_version = kwargs.get('grafana_version')
+    upgrade_launch = target_version is not None
+    if target_version is None:
+        target_version = next(repo.version for repo in plugin_context.repositories if repo.name == 'grafana')
+    disable_legacy_alerting = target_version >= Version('11.0.0')
     stdio.start_loading('Start grafana')
     for server in cluster_config.servers:
         client = clients[server]
@@ -256,13 +265,36 @@ def start(plugin_context, *args, **kwargs):
         bin_path = os.path.join(server_config["home_path"], 'bin/grafana-server')
         log_path = os.path.join(server_config["home_path"], 'data/log/grafana-console.log')
 
-        pid_cmd = '%s --homepath=%s --config=%s --pidfile=%s' % (bin_path, home_path, ini_path, grafana_pid_path)
+        executable = bin_path
+        unified_bin_path = os.path.join(home_path, 'bin/grafana')
+        if client.execute_command('test ! -x {} && test -x {}'.format(quote(bin_path), quote(unified_bin_path))):
+            executable = unified_bin_path + ' server'
+        pid_cmd = '%s --homepath=%s --config=%s --pidfile=%s' % (executable, home_path, ini_path, grafana_pid_path)
         ret = client.execute_command('''ps -aux | grep -e '%s$' | grep -v grep | awk '{print $2}' ''' % pid_cmd)
         if ret:
             for pid in ret.stdout.strip().split('\n'):
                 if pid and client.execute_command('ls /proc/%s/fd' % pid):
                     client.execute_command('kill -9 {}'.format(pid))
-        cmd = '%s --homepath=%s --config=%s --pidfile=%s > %s 2>&1 &' % (bin_path, home_path, ini_path, grafana_pid_path, log_path)
+        # Keep this instance's plugin processes in a session that stop can identify.
+        environment = []
+        if upgrade_launch:
+            # Use the validated database configuration for the migration and
+            # recovery starts even if OBD itself inherited database overrides.
+            settings_to_clear = DATABASE_ENV_VARS
+            if isolated or server in kwargs.get('grafana_restore_alert_config', ()):
+                settings_to_clear += ALERT_UPGRADE_ENV_VARS
+            environment = ['env'] + ['-u ' + key for key in settings_to_clear]
+        if disable_legacy_alerting or kwargs.get('grafana_enable_unified_alerting', False):
+            environment.append('GF_ALERTING_ENABLED=false')
+        if kwargs.get('grafana_enable_unified_alerting', False):
+            environment.append('GF_UNIFIED_ALERTING_ENABLED=true')
+        if isolated:
+            environment.extend((
+                'GF_SERVER_HTTP_ADDR=127.0.0.1', 'GF_SERVER_PROTOCOL=http',
+                'GF_SERVER_ROOT_URL=http://127.0.0.1:{}'.format(int(server_config['port'])),
+                'GF_SERVER_SERVE_FROM_SUB_PATH=false', 'GF_UNIFIED_ALERTING_EXECUTE_ALERTS=false',
+            ))
+        cmd = '{} > {} 2>&1 &'.format(' '.join(environment + ['setsid', pid_cmd]), log_path)
 
         ret = client.execute_command("cd %s; bash -c '%s'" % (home_path, cmd))
         if not ret:

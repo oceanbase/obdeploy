@@ -42,6 +42,25 @@ export default function Guide() {
 
   const isUpgrade = location.hash.split('/').pop()?.split('?')[1] === 'update';
 
+  const startOmsSetup = () => {
+    setOBCurrentStep(1);
+    setOmsDockerData([]);
+    setOmsTakeoverData({});
+    history.push(isUpgrade ? '/updateOms' : '/oms');
+  };
+
+  const installMenuButton = (
+    <Button className={buttonStyle} style={{ width: isCN ? 84 : 120 }}>
+      <Space>
+        {intl.formatMessage({
+          id: 'OBD.pages.Guide.Installation',
+          defaultMessage: '安装',
+        })}
+        <DownOutlined style={{ color: '#5C6B8A' }} />
+      </Space>
+    </Button>
+  );
+
   const guideConfigListRef = [
     ...!isUpgrade ? [
       {
@@ -146,19 +165,7 @@ export default function Guide() {
               },
             }}
           >
-            <Button
-              className={buttonStyle}
-              style={locale === 'zh-CN' ? { width: 84 } : { width: 120 }}
-            >
-              <Space>
-                {intl.formatMessage({
-                  id: 'OBD.pages.Guide.Installation',
-                  defaultMessage: '安装',
-                })}
-
-                <DownOutlined style={{ color: '#5C6B8A' }} />
-              </Space>
-            </Button>
+            {installMenuButton}
           </Dropdown>
         </> : <Button
           onClick={() => {
@@ -246,42 +253,42 @@ export default function Guide() {
         id: 'OBD.pages.Guide.ItIsAOneStop',
         defaultMessage: '数据库一站式数据传输和同步产品',
       }),
-      action: (
+      action: isUpgrade ? (
         <Button
-          onClick={() => {
-            setOBCurrentStep(1);
-            if (isUpgrade) {
-              history.push('/updateOms');
-              setOmsDockerData([]);
-              setOmsTakeoverData({});
-            } else {
-              history.push('/oms');
-            }
-          }}
+          onClick={startOmsSetup}
           className={buttonStyle}
-          style={
-            locale === 'zh-CN'
-              ? {
-                width: 63,
-                marginBottom: isUpgrade ? 58 : 0
-              }
-              :
-              {
-                width: 100, marginBottom: isUpgrade ? 58 : 0
-              }
-          }
+          style={{ width: isCN ? 63 : 100, marginBottom: 58 }}
         >
-          {
-            isUpgrade ? intl.formatMessage({
-              id: 'OBD.pages.Guide.Upgrade',
-              defaultMessage: '升级',
-            }) : intl.formatMessage({
-              id: 'OBD.pages.Guide.Installation',
-              defaultMessage: '安装',
-            })
-          }
-
+          {intl.formatMessage({
+            id: 'OBD.pages.Guide.Upgrade',
+            defaultMessage: '升级',
+          })}
         </Button>
+      ) : (
+        <Dropdown
+          menu={{
+            items: [
+              {
+                key: '/oms',
+                label: intl.formatMessage({
+                  id: 'OBD.pages.Guide.OmsInstallation',
+                  defaultMessage: 'OMS 安装',
+                }),
+                onClick: startOmsSetup,
+              },
+              {
+                key: '/omsScaleOut',
+                label: intl.formatMessage({
+                  id: 'OBD.pages.Guide.OmsScaleOut',
+                  defaultMessage: 'OMS 扩容',
+                }),
+                onClick: () => history.push('/omsScaleOut'),
+              },
+            ],
+          }}
+        >
+          {installMenuButton}
+        </Dropdown>
       ),
     },
   ];

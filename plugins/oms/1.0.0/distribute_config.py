@@ -19,7 +19,7 @@ import os
 import time
 
 from ssh import get_root_permission_client
-from tool import YamlLoader, get_sudo_prefix, docker_run_sudo_prefix
+from tool import YamlLoader, get_sudo_prefix, docker_container_info, docker_run_sudo_prefix
 
 
 class DoubleQuotedString(str):
@@ -40,6 +40,7 @@ def distribute_config(plugin_context, new_cluster_config=None, *args, **kwargs):
     regions_server_map = plugin_context.get_variable('regions_server_map')
     regions_config = plugin_context.get_variable('regions_config')
 
+    containers = plugin_context.get_variable('oms_containers', default={})
     stdio.verbose('distribute config')
     yaml = YamlLoader(stdio)
     yaml.representer.add_representer(DoubleQuotedString, double_quoted_representer)
@@ -48,8 +49,11 @@ def distribute_config(plugin_context, new_cluster_config=None, *args, **kwargs):
             client = clients[server]
             container_name = global_config.get('container_name')
             prefix = docker_run_sudo_prefix(client)
-            ret = client.execute_command('%sdocker ps -a --filter "name=%s" --format "{{json .}}"' % (prefix, container_name)).stdout.strip()
-            if not ret or new_cluster_config:
+            container = docker_container_info(client, prefix, container_name, containers.get(server))
+            if container is None:
+                stdio.error('%s: cannot verify OMS container %s' % (server, container_name))
+                return plugin_context.return_false()
+            if not container or new_cluster_config:
                 server_config = cluster_config.get_server_conf(server)
                 generate_config_dir = server_config.get('config_mount_path')
                 if not generate_config_dir:

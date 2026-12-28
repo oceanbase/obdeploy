@@ -1,0 +1,30 @@
+# Deploy a commercial OBProxy RPM imported with `obd mirror clone`.
+# See README.md in this directory before deploying.
+# Configure SSH when the OBProxy server is remote.
+# user:
+#   username: admin
+#   key_file: /home/admin/.ssh/id_rsa
+#   port: 22
+obproxy:
+  version: 4.4.2.0
+  # Pin the intended build using the md5 column of `obd mirror list local`.
+  # This is OBD's package identifier, not the RPM file's SHA-256.
+  # package_hash: <OBD package identifier>
+  servers:
+    - 192.168.1.5
+  global:
+    home_path: /home/admin/obproxy-commercial
+    listen_port: 2883
+    prometheus_listen_port: 2884
+    rpc_listen_port: 2885
+    # Existing OceanBase root servers: use their SQL ports, not RPC ports.
+    rs_list: 192.168.1.2:2881;192.168.1.3:2881;192.168.1.4:2881
+    # Must match the existing OceanBase cluster's appname.
+    cluster_name: obcluster
+    enable_cluster_checkout: false
+    skip_proxy_sys_private_check: true
+    enable_strict_kernel_release: false
+    # Set a strong password for root@proxysys before deploying.
+    # obproxy_sys_password: <OBProxy management password>
+    # Password of proxyro@sys in the existing OceanBase cluster, NOT root@sys.
+    # observer_sys_password: <existing proxyro password>

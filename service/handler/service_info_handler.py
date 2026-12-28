@@ -309,19 +309,22 @@ class ServiceInfoHandler(BaseHandler):
             res = self.context['metadb_cursor'].fetchall(sql, raise_exception=True)
             log.get_logger().info('ocp server ip: %s' % res)
             component_servers = []
-            component_info = []
             for _ in res:
                 component_servers.append(_['id'].split(':')[0])
-            component_info.append(ComponentInfo(name=const.OCP_SERVER_CE, ip=component_servers))
             ocp_version = self.context['metadb_cursor'].fetchone(
                 "select `value` from %s.config_properties where `key` = 'ocp.version'" % metadb.database, raise_exception=True)['value']
             log.get_logger().info('ocp version: %s' % ocp_version)
             log.get_logger().info('get obd user')
             deploy = self.obd.deploy_manager.get_deploy_config(metadb.cluster_name)
             log.get_logger().info('deploy: %s' % deploy)
+            component_name = const.OCP_SERVER_CE
             if deploy and deploy.deploy_info.status in [DeployStatus.STATUS_RUNNING, DeployStatus.STATUS_UPRADEING]:
                 deploy_config = deploy.deploy_config
                 user = deploy_config.user.username
+                # Community deployments through 4.2.1 also used the unsuffixed name.
+                if const.OCP_SERVER in deploy_config.components and Version(ocp_version) > Version('4.2.1'):
+                    component_name = const.OCP_SERVER
+            component_info = [ComponentInfo(name=component_name, ip=component_servers)]
             return OcpServerInfo(user=user, ocp_version=ocp_version, component=component_info, tips=tips)
         except Exception as e:
             log.get_logger().error('failed to get ocp info: %s' % e)

@@ -150,6 +150,7 @@ export default function CheckInfo({
       {
         productName: 'OBProxy',
         version: obproxy.version,
+        isCommunity: obproxyVersionInfo?.versionType === 'ce',
       },
     ];
 
