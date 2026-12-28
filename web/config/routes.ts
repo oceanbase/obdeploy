@@ -71,6 +71,11 @@ export default [
         component: 'Oms/Update',
         name: 'oms升级',
       },
+      {
+        path: 'omsScaleOut',
+        component: 'Oms/ScaleOut',
+        name: 'oms扩容',
+      },
     ],
   },
 ];

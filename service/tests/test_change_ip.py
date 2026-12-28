@@ -11,6 +11,8 @@ from unittest import mock
 
 import const
 from _change_ip import ChangeIpError, DeploymentAddressChanger
+from _cmd import ClusterMajorCommand
+from _deploy import ObserverIdentity
 from _lock import LockMode
 from _stdio import IO
 from core import ObdHome
@@ -18,6 +20,11 @@ from tool import YamlLoader
 
 
 class DeploymentAddressChangerTest(unittest.TestCase):
+
+    def test_change_ip_command_requires_opt_in(self):
+        self.assertNotIn('change-ip', ClusterMajorCommand().commands)
+        with mock.patch.object(const, 'ENABLE_STANDALONE_CHANGE_IP', True):
+            self.assertIn('change-ip', ClusterMajorCommand().commands)
 
     def test_build_plan_preserves_server_names_for_default_and_cluster_styles(self):
         source = {
@@ -174,6 +181,23 @@ class ChangeClusterIpTest(unittest.TestCase):
         self.verify_ssh_patcher.stop()
         self.temp_dir.cleanup()
 
+    def test_existing_standalone_with_empty_inner_config_keeps_management_ip(self):
+        self._dump(self.inner_config_path, {const.COMP_OB_STANDALONE: {}})
+        deploy = self.obd.deploy_manager.get_deploy_config(self.deploy_name)
+        cluster = deploy.deploy_config.components[const.COMP_OB_STANDALONE]
+        context = mock.Mock(deploy_status=deploy.deploy_info.status)
+        self.assertIsNone(ObserverIdentity.prepare(context, cluster))
+        self.assertEqual('10.0.0.8', ObserverIdentity.identity_ip(cluster))
+        self.assertEqual({const.COMP_OB_STANDALONE: {}}, self._load(self.inner_config_path))
+
+    def test_change_cluster_ip_disabled_before_accessing_deployment(self):
+        with mock.patch.object(self.obd.deploy_manager, 'get_deploy_config') as get_deploy:
+            for dry_run in (False, True):
+                self.assertFalse(self.obd.change_cluster_ip(
+                    self.deploy_name, '10.0.0.8', '10.0.0.9', dry_run=dry_run, need_confirm=False))
+            get_deploy.assert_not_called()
+        self.assertIn('change-ip is disabled', self.output.getvalue())
+
     def _dump(self, path, data):
         with open(path, 'w') as f:
             self.yaml.dump(data, f)
@@ -187,6 +211,7 @@ class ChangeClusterIpTest(unittest.TestCase):
         with open(path, 'rb') as f:
             return f.read()
 
+    @mock.patch.object(const, 'ENABLE_STANDALONE_CHANGE_IP', True)
     def test_change_cluster_ip_commits_config_and_keeps_inner_config(self):
         original_inner = self._read_bytes(self.inner_config_path)
 
@@ -211,6 +236,7 @@ class ChangeClusterIpTest(unittest.TestCase):
         self.assertEqual(1, len(glob.glob(self.config_path + '.change-ip.*.bak')))
         self.assertEqual('UNCHNAGE', self._load(self.data_path)['config_status'])
 
+    @mock.patch.object(const, 'ENABLE_STANDALONE_CHANGE_IP', True)
     def test_change_cluster_ip_dry_run_does_not_write_files(self):
         original_config = self._read_bytes(self.config_path)
 
@@ -226,6 +252,7 @@ class ChangeClusterIpTest(unittest.TestCase):
         self.assertEqual(original_config, self._read_bytes(self.config_path))
         self.assertEqual([], glob.glob(self.config_path + '.change-ip.*.bak'))
 
+    @mock.patch.object(const, 'ENABLE_STANDALONE_CHANGE_IP', True)
     def test_change_cluster_ip_allows_primary_standby_metadata_with_action_required(self):
         inner_config = self._load(self.inner_config_path)
         inner_config[const.COMP_OB_STANDALONE]['$_component_global_attrs']['$_primary_tenant'] = {
@@ -247,6 +274,7 @@ class ChangeClusterIpTest(unittest.TestCase):
             self.output.getvalue()
         )
 
+    @mock.patch.object(const, 'ENABLE_STANDALONE_CHANGE_IP', True)
     def test_change_cluster_ip_allows_standby_relation_metadata_with_action_required(self):
         inner_config = self._load(self.inner_config_path)
         inner_config[const.COMP_OB_STANDALONE]['$_component_global_attrs']['$_standby_relation'] = {

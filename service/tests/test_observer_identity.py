@@ -362,6 +362,10 @@ class FakeWorkflow(object):
 
 class ObserverIdentityTest(unittest.TestCase):
 
+    @mock.patch.object(const, 'ENABLE_STANDALONE_CHANGE_IP', True)
+    def _prepare_loopback(self, cluster):
+        return ObserverIdentity.prepare(FakePluginContext(cluster), cluster)
+
     def _obshell_dashboard_url(self, cluster):
         plugin = load_obshell_dashboard_plugin()
         cluster.config['obshell_port'] = 2886
@@ -377,7 +381,7 @@ class ObserverIdentityTest(unittest.TestCase):
 
     def test_obshell_dashboard_preserves_all_standalone_loopback_contracts(self):
         fresh = FakeClusterConfig(server_ip=const.OBSERVER_LOOPBACK_IP)
-        ObserverIdentity.prepare(FakePluginContext(fresh), fresh)
+        self._prepare_loopback(fresh)
         markerless_legacy = FakeClusterConfig(
             version='4.2.5.3', local_ip=const.OBSERVER_LOOPBACK_IP,
             server_ip=const.OBSERVER_LOOPBACK_IP)
@@ -431,15 +435,91 @@ class ObserverIdentityTest(unittest.TestCase):
             corrupt = InnerConfig(path, YamlLoader())
             self.assertIsNotNone(corrupt.load_error)
 
+    def test_default_keeps_real_ip_without_recording_loopback(self):
+        for status in (DeployStatus.STATUS_DEPLOYED, DeployStatus.STATUS_RUNNING):
+            for config in ({}, {'local_ip': '10.0.0.8'}, {'devname': 'eth0'}):
+                with self.subTest(status=status, config=config):
+                    cluster = FakeClusterConfig(version='4.6.0.0')
+                    cluster.config.update(config)
+                    context = FakePluginContext(cluster, status)
+                    self.assertIsNone(ObserverIdentity.prepare(context, cluster))
+                    self.assertEqual({}, cluster.attrs)
+                    self.assertEqual(cluster.server.ip, ObserverIdentity.identity_ip(cluster))
+
+    def test_default_rejects_conflicting_local_ip_before_standalone_start(self):
+        cluster = FakeClusterConfig(version='4.4.2.3', local_ip='10.0.0.9')
+        context = FakePluginContext(cluster)
+        with self.assertRaises(ObserverIdentityError) as error:
+            ObserverIdentity.prepare(context, cluster)
+        for detail in ('servers', '10.0.0.8', 'local_ip', '10.0.0.9'):
+            self.assertIn(detail, str(error.exception))
+        self.assertEqual({}, cluster.attrs)
+
+    def test_default_accepts_equivalent_ipv6_without_initialization_probe(self):
+        cluster = FakeClusterConfig(server_ip='2001:0DB8:0000:0000:0000:0000:0000:0001',
+                                    local_ip='2001:db8::1')
+        context = FakePluginContext(cluster)
+        context.clients = {}
+        self.assertIsNone(ObserverIdentity.prepare(context, cluster))
+        self.assertEqual({}, cluster.attrs)
+
+    def test_default_conflicting_local_ip_propagates_inspection_failure(self):
+        cluster = FakeClusterConfig(local_ip='10.0.0.9')
+        context = FakePluginContext(cluster)
+        context.clients[cluster.server] = FailedInspectionClient()
+        with self.assertRaisesRegex(ObserverIdentityError, 'ssh connection failed'):
+            ObserverIdentity.prepare(context, cluster)
+
+    def test_default_local_ip_check_preserves_existing_and_older_deployments(self):
+        for version, status, client in (
+                ('4.4.2.3', DeployStatus.STATUS_RUNNING, FakeClient()),
+                ('4.4.2.3', DeployStatus.STATUS_DEPLOYED, InitializedClient()),
+                ('4.4.2.2', DeployStatus.STATUS_DEPLOYED, FakeClient())):
+            with self.subTest(version=version, status=status):
+                cluster = FakeClusterConfig(version=version, local_ip='10.0.0.9')
+                context = FakePluginContext(cluster, status)
+                context.clients[cluster.server] = client
+                self.assertIsNone(ObserverIdentity.prepare(context, cluster))
+                self.assertEqual({}, cluster.attrs)
+
+    def test_default_bootstrap_uses_management_ip_for_observer_and_rs_list(self):
+        for version in ('4.2.5.0', '4.6.0.0'):
+            with self.subTest(version=version):
+                cluster = FakeClusterConfig()
+                context = FakePluginContext(cluster)
+                context.variables['cfg_url'] = ''
+                context.clients[cluster.server].execute_command = mock.Mock(
+                    return_value=CommandResult(success=False))
+                self.assertIsNone(ObserverIdentity.prepare(context, cluster))
+                self.assertTrue(load_start_pre_plugin(version).start_pre(context))
+                command = context.variables['clusters_cmd'][cluster.server]
+                self.assertIn("-r '10.0.0.8:2882:2881'", command)
+                self.assertIn("-I '10.0.0.8'", command)
+
+    def test_disabling_change_ip_preserves_planned_and_verified_loopback(self):
+        cluster = FakeClusterConfig()
+        planned = self._prepare_loopback(cluster)
+        self.assertEqual(planned, ObserverIdentity.prepare(FakePluginContext(cluster), cluster))
+        ObserverIdentity.verify(cluster, [{'svr_ip': const.OBSERVER_LOOPBACK_IP}])
+        context = FakePluginContext(cluster, DeployStatus.STATUS_RUNNING)
+        marker = ObserverIdentity.prepare(context, cluster)
+        self.assertEqual(const.OBSERVER_IDENTITY_VERIFIED, marker['state'])
+        self.assertEqual(const.OBSERVER_LOOPBACK_IP, ObserverIdentity.identity_ip(cluster))
+        self.assertEqual(cluster.server.ip, ObserverIdentity.management_ip(cluster))
+        cluster.config['local_ip'] = cluster.server.ip
+        with self.assertRaises(ObserverIdentityError):
+            ObserverIdentity.prepare(context, cluster)
+
     def test_fresh_supported_standalone_persists_planned_marker(self):
         cluster = FakeClusterConfig(version='4.4.2.3')
-        marker = ObserverIdentity.prepare(FakePluginContext(cluster), cluster)
+        marker = self._prepare_loopback(cluster)
         self.assertEqual(const.OBSERVER_LOOPBACK_IP, marker['ip'])
         self.assertEqual(const.OBSERVER_IDENTITY_PLANNED, marker['state'])
         self.assertEqual(const.OBSERVER_IDENTITY_FRESH_BOOTSTRAP, marker['source'])
         self.assertEqual('10.0.0.8', ObserverIdentity.management_ip(cluster))
         self.assertEqual(const.OBSERVER_LOOPBACK_IP, ObserverIdentity.identity_ip(cluster))
 
+    @mock.patch.object(const, 'ENABLE_STANDALONE_CHANGE_IP', True)
     def test_community_component_and_historical_cluster_are_unchanged(self):
         community = FakeClusterConfig(name=const.COMP_OB_CE, version='4.6.0.0')
         self.assertIsNone(ObserverIdentity.prepare(FakePluginContext(community), community))
@@ -462,7 +542,7 @@ class ObserverIdentityTest(unittest.TestCase):
 
     def test_version_before_bp3_is_unchanged_unless_legacy_loopback_is_explicit(self):
         old = FakeClusterConfig(version='4.4.2.2')
-        self.assertIsNone(ObserverIdentity.prepare(FakePluginContext(old), old))
+        self.assertIsNone(self._prepare_loopback(old))
         legacy = FakeClusterConfig(version='4.2.5.3', local_ip=const.OBSERVER_LOOPBACK_IP)
         legacy_context = FakePluginContext(legacy, DeployStatus.STATUS_RUNNING)
         legacy_context.clients[legacy.server] = InitializedClient()
@@ -480,7 +560,7 @@ class ObserverIdentityTest(unittest.TestCase):
 
     def test_verify_and_externalize_only_verified_identity(self):
         cluster = FakeClusterConfig()
-        ObserverIdentity.prepare(FakePluginContext(cluster), cluster)
+        self._prepare_loopback(cluster)
         self.assertEqual(const.OBSERVER_LOOPBACK_IP,
                          ObserverIdentity.externalize_ip(cluster, const.OBSERVER_LOOPBACK_IP))
         ObserverIdentity.verify(cluster, [{'svr_ip': const.OBSERVER_LOOPBACK_IP}])
@@ -504,7 +584,7 @@ class ObserverIdentityTest(unittest.TestCase):
 
     def test_identity_verification_is_independent_from_upgrade_bootstrap(self):
         cluster = FakeClusterConfig()
-        ObserverIdentity.prepare(FakePluginContext(cluster), cluster)
+        self._prepare_loopback(cluster)
         cursor = FakeObserverIdentityCursor([{
             'svr_ip': const.OBSERVER_LOOPBACK_IP,
             'svr_port': 2882,
@@ -527,7 +607,7 @@ class ObserverIdentityTest(unittest.TestCase):
 
     def test_identity_verification_fails_closed_on_live_mismatch(self):
         cluster = FakeClusterConfig()
-        ObserverIdentity.prepare(FakePluginContext(cluster), cluster)
+        self._prepare_loopback(cluster)
         cursor = FakeObserverIdentityCursor([{
             'svr_ip': '10.0.0.8',
             'svr_port': 2882,
@@ -549,7 +629,7 @@ class ObserverIdentityTest(unittest.TestCase):
 
     def test_identity_verification_times_out_after_900_seconds(self):
         cluster = FakeClusterConfig()
-        ObserverIdentity.prepare(FakePluginContext(cluster), cluster)
+        self._prepare_loopback(cluster)
         cursor = FakeObserverIdentityCursor([])
         context = FakeObserverIdentityContext(cluster, cursor)
         plugin = load_verify_observer_identity_plugin()
@@ -562,6 +642,7 @@ class ObserverIdentityTest(unittest.TestCase):
         self.assertTrue(any('timed out after 900 seconds' in message
                             for message in context.stdio.errors))
 
+    @mock.patch.object(const, 'ENABLE_STANDALONE_CHANGE_IP', True)
     def test_explicit_conflict_and_corrupt_inner_config_fail_closed(self):
         conflict = FakeClusterConfig(local_ip='10.0.0.8')
         with self.assertRaises(ObserverIdentityError):
@@ -584,7 +665,7 @@ class ObserverIdentityTest(unittest.TestCase):
         for version in ('4.2.5.0', '4.6.0.0'):
             with self.subTest(version=version):
                 cluster = FakeClusterConfig()
-                ObserverIdentity.prepare(FakePluginContext(cluster), cluster)
+                self._prepare_loopback(cluster)
                 context = FakePluginContext(cluster)
                 context.clients[cluster.server] = FakeClient()
                 plugin = load_start_pre_plugin(version)
@@ -632,7 +713,7 @@ class ObserverIdentityTest(unittest.TestCase):
 
     def test_network_dr_capabilities_fail_closed(self):
         cluster = FakeClusterConfig()
-        ObserverIdentity.prepare(FakePluginContext(cluster), cluster)
+        self._prepare_loopback(cluster)
         with self.assertRaises(ObserverIdentityError):
             ObserverIdentity.reject_loopback_capability({'standalone': cluster}, 'tenant switchover')
 

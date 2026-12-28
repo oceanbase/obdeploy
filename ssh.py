@@ -337,7 +337,7 @@ class SshClient(SafeStdio):
     LOCAL_HOST = ['127.0.0.1', 'localhost', '127.1', '127.0.1']
     DISABLED_ALGORITHMS = dict(pubkeys=["rsa-sha2-512", "rsa-sha2-256"])
 
-    def __init__(self, config, stdio=None):
+    def __init__(self, config, stdio=None, force_ssh=False):
         self.config = config
         self.stdio = stdio
         self.sftp = None
@@ -347,6 +347,7 @@ class SshClient(SafeStdio):
         self._remote_transporter = None
         self.task_queue = None
         self.result_queue = None
+        self._force_ssh = force_ssh
         self._is_local = self.is_local()
         self._disable_local = False
         self.get_pty = False
@@ -437,7 +438,7 @@ class SshClient(SafeStdio):
         try:
             self.ssh_client.set_missing_host_key_policy(AutoAddPolicy())
             self.ssh_client.set_log_channel(None)
-            stdio.verbose('host: %s, port: %s, user: %s, password: %s' % (self.config.host, self.config.port, self.config.username, self.config.password))
+            stdio.verbose('host: %s, port: %s, user: %s' % (self.config.host, self.config.port, self.config.username))
             self.ssh_client.connect(
                 self.config.host,
                 port=self.config.port,
@@ -481,6 +482,8 @@ class SshClient(SafeStdio):
         return False
 
     def is_local(self):
+        if self._force_ssh:
+            return False
         return self.is_localhost() and self.config.username == getpass.getuser() or \
             (COMMAND_ENV.get(ENV_HOST_IP_MODE, '0') == '1' and self.config.host in NetUtil.get_all_ips())
 

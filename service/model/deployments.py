@@ -326,6 +326,9 @@ class CreateTenantLog(BaseModel):
 class Deployment(BaseModel):
     name: str = Body(..., description='deployment name')
     status: str = Body(..., description='status, ex:CONFIGURED,DEPLOYED,STARTING,RUNNING,DESTROYED,UPGRADING')
+    component: str = Body('', description='OMS component name')
+    version: str = Body('', description='OMS version')
+    image: str = Body('', description='OMS image reference')
 
 
 class DeploymentReport(BaseModel):

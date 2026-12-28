@@ -2,13 +2,13 @@ import type { RequestConfig } from '@umijs/max';
 import { getLocale } from '@umijs/max';
 
 export const request: RequestConfig = {
+  timeout: 180000,
   requestInterceptors: [
     (url, options) => {
       return {
         url: url,
         options: {
           ...options,
-          timeout: 180000,
           errorHandler: (e) => {
             console.log('---------------------------------------------');
             console.log('error.name:', e.name);

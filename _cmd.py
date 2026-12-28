@@ -26,7 +26,7 @@ import datetime
 import copy
 import getpass
 from uuid import uuid1 as uuid, UUID
-from optparse import OptionParser, BadOptionError, Option, IndentedHelpFormatter
+from optparse import OptionParser, BadOptionError, Option, IndentedHelpFormatter, Values
 
 import const
 from core import ObdHome
@@ -995,6 +995,15 @@ class ClusterScaleoutCommand(ClusterMirrorCommand):
         self.parser.add_option('-f', '--force', action='store_true', help="Force deploy, overwrite the home_path.", default=False)
         self.parser.add_option('-C', '--clean', action='store_true', help="Clean the home path if the directory belong to you.", default=False)
         self.parser.add_option('-t', '--scale_out_timeout', type='int', help="Scale out timeout in seconds.", default=3600)
+        self.parser.add_option('--precheck-only', action='store_true', help='Only run the OMS scale-out precheck without side effects.', default=False)
+        self.parser.add_option('--status', type='string', help='Query an OMS scale-out operation by operation ID.')
+        self.parser.add_option('--resume', type='string', help='Resume an OMS scale-out operation by operation ID.')
+        self.parser.add_option('--expected-revision', type='int', help='Expected revision of the OMS scale-out operation.')
+        self.parser.add_option('--close-preview', type='string', help='Preview partial closure of an OMS scale-out operation.')
+        self.parser.add_option('--close', type='string', help='Partially close an OMS scale-out operation.')
+        self.parser.add_option('--keep-regions', type='string', help='Comma separated OMS region codes to retain during partial closure.')
+        self.parser.add_option('--final-topology-digest', type='string', help='Final topology digest returned by close-preview.')
+        self.parser.add_option('--change-ref', type='string', help='Operation or change ticket reference.')
 
     def _do_command(self, obd):
         if self.cmds:
@@ -1253,9 +1262,9 @@ class ClusterChangeRepositoryCommand(ClusterMirrorCommand):
 class CLusterUpgradeCommand(ClusterMirrorCommand):
 
     def __init__(self):
-        super(CLusterUpgradeCommand, self).__init__('upgrade', 'Upgrade a cluster.')
+        super(CLusterUpgradeCommand, self).__init__('upgrade', 'Upgrade a component or its managed dependency.')
         self.parser.add_option('-c', '--component', type='string', help="Component name to upgrade.")
-        self.parser.add_option('-V', '--version', type='string', help="Target version.")
+        self.parser.add_option('-V', '--version', type='string', help="Target component version, or exact dependency version with --dep.")
         self.parser.add_option('--tag', type='string', help="Docker component tag.")
         self.parser.add_option('-i', '--image-name', type='string', help="Docker component image name.")
         self.parser.add_option('--skip-check', action='store_true', help="Skip all the possible checks.")
@@ -1267,7 +1276,38 @@ class CLusterUpgradeCommand(ClusterMirrorCommand):
         self.parser.add_option('--oms-backup-path', type='string', help="Upgrade the OMS backup meta data directory", default=os.path.join(os.path.expanduser('~'), 'oms', 'meta_backup_data'))
         self.parser.add_option('--disable-oms-backup', '--dob', action='store_true', help="disable OMS backup meta data.")
 
+        group = self.parser.add_option_group('Managed OCP Server dependency')
+        group.add_option('--dependency', '--dep', metavar='NAME', type='choice', choices=[const.COMP_JRE],
+                         help='Upgrade openjdk-jre for ocp-server or ocp-server-ce instead of the component.')
+        group.add_option('--list', dest='list_versions', action='store_true', help='List current and compatible JRE versions.')
+        group.add_option('--check', action='store_true', help='Stage and verify the target JRE without restarting OCP.')
+        group.add_option('--resume', action='store_true', help='Resume an interrupted JRE operation.')
+        group.add_option('--rollback', action='store_true', help='Restore the previous JRE.')
+        self.dependency_options = {option.dest for option in group.option_list}
+
+    def parse_command(self):
+        # A typo in --dependency or --check must never trigger a real upgrade.
+        # Distinguish explicit component options from their non-empty defaults.
+        self.parser.allow_undefine = False
+        supplied, self.cmds = self.parser.parse_args(self.args, values=Values())
+        self.opts = self.parser.get_default_values()
+        vars(self.opts).update(vars(supplied))
+        if self.opts.dependency:
+            conflicts = set(vars(supplied)) - self.dependency_options - {'component', 'version'}
+            if conflicts or len(self.cmds) != 1:
+                self.parser.error('Use --dependency with one deployment name and no component upgrade options.')
+        elif self.dependency_options.intersection(vars(supplied)):
+            self.parser.error('--list, --check, --resume and --rollback require --dependency openjdk-jre.')
+        else:
+            # Preserve the original option namespace passed to component plugins.
+            for dest in self.dependency_options:
+                delattr(self.opts, dest)
+        return self.opts
+
     def _do_command(self, obd):
+        if getattr(self.opts, 'dependency', None) == const.COMP_JRE:
+            return obd.upgrade_jre(self.cmds[0])
+
         oms_upgrade_mode = None
         if len(self.cmds) == 2 and self.cmds[1] in ['offline', 'online']:
             oms_upgrade_mode = self.cmds[1]
@@ -1724,7 +1764,8 @@ class ClusterMajorCommand(MajorCommand):
         self.register_command(ClusterRestartCommand())
         self.register_command(ClusterRedeployCommand())
         self.register_command(ClusterEditConfigCommand())
-        self.register_command(ClusterChangeIpCommand())
+        if const.ENABLE_STANDALONE_CHANGE_IP:
+            self.register_command(ClusterChangeIpCommand())
         self.register_command(ClusterReloadCommand())
         self.register_command(ClusterReloadCommand())
         self.register_command(CLusterUpgradeCommand())

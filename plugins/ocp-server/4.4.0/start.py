@@ -183,7 +183,14 @@ def start(plugin_context, multi_process_flag=False, start_env=None, *args, **kwa
         else:
             use_parameter = True
 
-        if use_parameter:
+        if kwargs.get('jre_restart'):
+            # OCP may have persisted the last node's settings during scale-out.
+            # Reapply only this instance's listener and log destination.
+            OCP_BOOTSTRAP_WITH_PROPERTY = generate_ocp_bootstrap_with_property({
+                'port': server_config['port'],
+                'logging_file_name': server_config['logging_file_name'],
+            })
+        elif use_parameter:
             start_parameters = {}
             if new_cluster_config:
                 old_config = plugin_context.cluster_config.get_server_conf_with_default(server)

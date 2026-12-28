@@ -87,6 +87,24 @@ class OBDWeb(object):
     async def startup_event() -> None:
         asyncio.create_task(OBDWeb.init_mirrors())
 
+        app.state.oms_recovery_task = asyncio.create_task(OBDWeb.recover_scale_out())
+
+    @staticmethod
+    async def recover_scale_out():
+        while True:
+            try:
+                await asyncio.get_running_loop().run_in_executor(None, handler_utils.new_oms_handler().recover_scale_out_tasks)
+            except Exception:
+                log.get_logger().exception('OMS recovery scan failed')
+            await asyncio.sleep(10)
+
+    @staticmethod
+    @app.on_event("shutdown")
+    async def shutdown_oms_recovery():
+        task = getattr(app.state, 'oms_recovery_task', None)
+        if task:
+            task.cancel()
+
     def start(self, port=8680):
         uvicorn.run(self.app, host='0.0.0.0', port=port, log_level="debug", reload=False, log_config=log.get_logger_config(file_name="{0}/{1}".format(CoreManager.INSTANCE.home_path, "app.log")))
 

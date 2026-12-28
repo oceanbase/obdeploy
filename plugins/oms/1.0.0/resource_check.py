@@ -51,13 +51,13 @@ def resource_check(plugin_context, work_dir_check=False, *args, **kwargs):
     servers_port = {}
     check_pass = plugin_context.get_variable('check_pass')
     critical = plugin_context.get_variable('critical')
-    if plugin_context.get_variable('resource_check_pass'):
-        for server in cluster_config.servers:
+    containers = plugin_context.get_variable('oms_containers', default={})
+    for server in cluster_config.servers:
+        state = containers.get(server, {}).get('State')
+        if state == 'running':
             check_pass(server, 'port')
             check_pass(server, 'dir_perm')
-        return plugin_context.return_true()
-
-    for server in cluster_config.servers:
+            continue
 
         server_config = cluster_config.get_server_conf_with_default(server)
         ip = server.ip
@@ -101,7 +101,7 @@ def resource_check(plugin_context, work_dir_check=False, *args, **kwargs):
             dir_perm_ok = True
             for path in data_paths:
                 dir_err = check_environment_work_dir(
-                    client, server, path, key=path, work_dir_empty_check=True)
+                    client, server, path, key=path, work_dir_empty_check=state != 'exited')
                 if dir_err is not None:
                     dir_perm_ok = False
                     critical(server, 'dir_perm', dir_err, [err.SUG_OMS_DATA_DIR_PERMISSION.format()])

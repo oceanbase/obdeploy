@@ -80,9 +80,18 @@ export default function OCPConfigNew({ setCurrent, current }: API.StepProp) {
   const isOldDB = getTailPath() === 'configuration';
   const { ocpConfigData, setOcpConfigData, setErrorVisible, setErrorsList } =
     useModel('global');
-  const { useRunningUser, isSingleOcpNode } = useModel('ocpInstallData');
+  const {
+    useRunningUser,
+    isSingleOcpNode,
+    siteUrlEdited: savedSiteUrlEdited,
+    setSiteUrlEdited: saveSiteUrlEdited,
+  } = useModel('ocpInstallData');
   const { components = {}, auth = {}, launch_user } = ocpConfigData;
   const { ocpserver = {} } = components;
+  // 仅在保存表单时同步编辑状态，避免未提交的修改影响重新进入向导。
+  const [siteUrlEdited, setSiteUrlEdited] = useState(
+    savedSiteUrlEdited ?? !!ocpserver.ocp_site_url,
+  );
   const [form] = ProForm.useForm();
   const [adminMsgInfo, setAdminMsgInfo] = useState<MsgInfoType>();
   const [metaMsgInfo, setMetaMsgInfo] = useState<MsgInfoType>();
@@ -99,9 +108,6 @@ export default function OCPConfigNew({ setCurrent, current }: API.StepProp) {
     let newOcpserver: any = {
       ...(ocpserver || {}),
       ...dataSource.ocpserver,
-      // ocp_site_url 由 ServiceConfig 独立 Input 维护，避免 undefined 覆盖已保存值
-      ocp_site_url:
-        dataSource.ocpserver?.ocp_site_url ?? ocpserver?.ocp_site_url,
       dns:
         dataSource.ocpserver?.dnsType !== 'vip'
           ? dataSource.ocpserver?.dns
@@ -131,6 +137,7 @@ export default function OCPConfigNew({ setCurrent, current }: API.StepProp) {
         dataSource.launch_user,
       );
     }
+    saveSiteUrlEdited(siteUrlEdited);
     setOcpConfigData({ ...result });
   };
 
@@ -371,7 +378,7 @@ export default function OCPConfigNew({ setCurrent, current }: API.StepProp) {
       ocpserver: {},
     };
 
-    // 对于 home_path、log_dir、soft_dir、ocp_site_url，优先使用保存的值
+    // 对于 home_path、log_dir、soft_dir，优先使用保存的值
     // 如果保存的值存在（包括空字符串），则使用保存的值；否则使用默认值
     updateValues.ocpserver.home_path = ocpserver?.home_path !== undefined
       ? ocpserver.home_path
@@ -385,15 +392,7 @@ export default function OCPConfigNew({ setCurrent, current }: API.StepProp) {
       ? ocpserver.soft_dir
       : soft_dir;
 
-    // 仅在有值时同步 ocp_site_url，避免用 undefined 覆盖 ServiceConfig 已写入表单的默认值
-    if (ocpserver?.ocp_site_url !== undefined) {
-      updateValues.ocpserver.ocp_site_url = ocpserver.ocp_site_url;
-    }
-
-    // 其他字段也同步更新
-    if (ocpserver?.port !== undefined) {
-      updateValues.ocpserver.port = ocpserver.port;
-    }
+    // 用户名、节点、端口和站点地址由 initialValues 初始化，路径变化时保留当前输入。
     if (ocpserver?.admin_password !== undefined) {
       updateValues.ocpserver.admin_password = ocpserver.admin_password;
     }
@@ -410,19 +409,9 @@ export default function OCPConfigNew({ setCurrent, current }: API.StepProp) {
       updateValues.ocpserver.manage_info = ocpserver.manage_info;
     }
 
-    if (!isUseNewDBRef.current) {
-      if (ocpserver?.servers !== undefined) {
-        updateValues.ocpserver.servers = ocpserver.servers;
-      }
-      // 不在此处回填 auth：auth 已由 initialValues 在挂载时初始化。
-      // 该 effect 依赖 ocpserver.home_path 等字段，用户编辑用户名时会经由
-      // deployUser -> home_path 的联动触发本 effect，若在此用 model 中的旧
-      // auth.user 覆盖表单，会把用户正在输入的用户名弹回旧值，导致“用户名无法修改”。
-    }
-
     // 更新表单值
     form.setFieldsValue(updateValues);
-  }, [current, ocpserver?.home_path, ocpserver?.log_dir, ocpserver?.soft_dir, ocpserver?.ocp_site_url]); // 监听关键字段变化，确保值能正确同步
+  }, [current, ocpserver?.home_path, ocpserver?.log_dir, ocpserver?.soft_dir]); // 监听关键字段变化，确保值能正确同步
 
   return (
     <ProForm
@@ -435,6 +424,8 @@ export default function OCPConfigNew({ setCurrent, current }: API.StepProp) {
         {!isUseNewDBRef.current && <UserConfig form={form} />}
         <ServiceConfig
           form={form}
+          siteUrlEdited={siteUrlEdited}
+          onSiteUrlEdit={() => setSiteUrlEdited(true)}
           adminMsgInfo={adminMsgInfo}
           setAdminMsgInfo={setAdminMsgInfo}
         />

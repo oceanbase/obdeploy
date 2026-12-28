@@ -16,18 +16,65 @@
 
 from __future__ import absolute_import, division, print_function
 
+import io
 import os
 import re
 import time
 import json
 import uuid
 import requests
+from paramiko import Ed25519Key, RSAKey
 from _rpm import Version
 from copy import deepcopy
 from requests.auth import HTTPBasicAuth
 
 from tool import Cursor, FileUtil, YamlLoader
 from _errno import EC_OBSERVER_CAN_NOT_MIGRATE_IN
+
+
+def _takeover_private_key(ssh_config, clients, servers):
+    if ssh_config.key_filename:
+        with open(os.path.expanduser(ssh_config.key_filename), 'r') as fd:
+            return fd.read()
+
+    # OCP uses a single credential for the entire OceanBase cluster. Other
+    # components in the deployment may have authenticated with different keys.
+    identities = set()
+    for server in servers:
+        client = clients[server]
+        if client._is_local:
+            continue
+        transport = client.ssh_client.get_transport()
+        handler = getattr(transport, 'auth_handler', None)
+        key = getattr(handler, 'private_key', None)
+        if not key or not transport.is_authenticated() or handler.auth_method != 'publickey':
+            raise ValueError("Cannot determine the SSH login key. Specify user.key_file or an existing OCP credential.")
+        if getattr(key, 'public_blob', None):
+            raise ValueError("SSH certificate authentication requires a separate OCP credential.")
+        identities.add((key.get_name(), key.asbytes()))
+
+    if len(identities) > 1:
+        raise ValueError("OceanBase hosts used different SSH keys. Specify a common OCP credential.")
+    if not identities:
+        # Local execution bypasses SSH. Preserve the previous local RSA default.
+        with open(os.path.expanduser('~/.ssh/id_rsa'), 'r') as fd:
+            return fd.read()
+
+    algorithm, public_key = identities.pop()
+    defaults = {'ssh-rsa': ('id_rsa', RSAKey), 'ssh-ed25519': ('id_ed25519', Ed25519Key)}
+    if algorithm not in defaults:
+        raise ValueError("Unsupported default SSH key. Specify user.key_file or an existing OCP credential.")
+    filename, key_type = defaults[algorithm]
+    try:
+        with open(os.path.expanduser('~/.ssh/' + filename), 'r') as fd:
+            content = fd.read()
+        # Validate the exact bytes sent to OCP, including when an agent was used.
+        if key_type.from_private_key(io.StringIO(content)).asbytes() == public_key:
+            return content
+    except Exception:
+        # Never include key parsing errors or their input in task logs.
+        pass
+    raise ValueError("Cannot match %s to the SSH login key. Specify user.key_file or an existing OCP credential." % filename)
 
 
 def takeover(plugin_context, cursors=None, *args, **kwargs):
@@ -47,11 +94,7 @@ def takeover(plugin_context, cursors=None, *args, **kwargs):
         if len(clients) == 0:
             stdio.error("no available clients")
             return plugin_context.return_false()
-        ssh_client = None
-        for ssh_client in clients.values():
-            if ssh_client != None:
-                break
-        ssh_config = ssh_client.config
+        ssh_config = clients[cluster_config.servers[0]].config
         cursors = plugin_context.get_return('takeover_connect').get_return('cursor') if not cursors else cursors
         cursor = cursors[cluster_config.servers[0]]
         # query host types, add host type if current host_type is not empty and no matched record in ocp, otherwise use the first one
@@ -84,10 +127,7 @@ def takeover(plugin_context, cursors=None, *args, **kwargs):
                 credential_type = "PASSWORD"
                 pass_phrase = ssh_config.password
             else:
-                key_file = ssh_config.key_filename if ssh_config.key_filename is not None else '{0}/.ssh/id_rsa'.format(
-                    os.path.expanduser("~"))
-                with open(key_file, 'r') as fd:
-                    pass_phrase = fd.read()
+                pass_phrase = _takeover_private_key(ssh_config, clients, cluster_config.servers)
             create_credential_data = {"targetType": "HOST", "name": name,
                                       "sshCredentialProperty": {"type": credential_type,
                                                                 "username": ssh_config.username,

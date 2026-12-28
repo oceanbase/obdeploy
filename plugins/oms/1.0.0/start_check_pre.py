@@ -15,10 +15,8 @@
 
 from __future__ import absolute_import, division, print_function
 
-import json
-
 import _errno as err
-from tool import set_plugin_context_variables, docker_run_sudo_prefix
+from tool import docker_container_info, docker_run_sudo_prefix, set_plugin_context_variables
 
 def start_check_pre(plugin_context, init_check_status=False, first_start=False, precheck=False, *args, **kwargs):
 
@@ -77,23 +75,20 @@ def start_check_pre(plugin_context, init_check_status=False, first_start=False, 
     if init_check_status:
         return plugin_context.return_true(start_check_status=check_status)
 
-    resource_check_pass = False
-    connect_check_pass = False
-    global_config = cluster_config.get_global_conf()
-    container_name = global_config['container_name']
+    containers = {}
+    container_name = cluster_config.get_global_conf()['container_name']
     exist_container_server = []
-    for server in cluster_config.servers:
-        client = plugin_context.clients[server]
-        prefix = docker_run_sudo_prefix(client)
-        if not precheck:
-            ret = client.execute_command('%sdocker ps --filter "name=%s " --format "{{json .}}"' % (prefix, container_name)).stdout.strip()
-            if ret and first_start:
+    if not precheck:
+        for server in cluster_config.servers:
+            client = plugin_context.clients[server]
+            prefix = docker_run_sudo_prefix(client)
+            container = docker_container_info(client, prefix, container_name)
+            if container is None:
+                stdio.error('%s: failed to query container %s' % (server, container_name))
+                return plugin_context.return_false()
+            containers[server] = container
+            if first_start and container:
                 exist_container_server.append(server.ip)
-            if ret and json.loads(ret).get('State') == 'running':
-                stdio.verbose('%s is runnning, skip' % server)
-                resource_check_pass = True
-                connect_check_pass = True
-                continue
     if exist_container_server:
         stdio.error('container %s already exists on server %s, please remove it first' % (container_name, ','.join(exist_container_server)))
         return plugin_context.return_false()
@@ -101,8 +96,8 @@ def start_check_pre(plugin_context, init_check_status=False, first_start=False, 
     variables_dict = {
         'start_check_status': check_status,
         'check_pass': check_pass,
-        'resource_check_pass': resource_check_pass,
-        'connect_check_pass': connect_check_pass,
+        'oms_containers': containers,
+        'connect_check_pass': all(containers.get(server, {}).get('State') == 'running' for server in cluster_config.servers),
         'check_fail': check_fail,
         'wait_2_pass': wait_2_pass,
         'error': error,

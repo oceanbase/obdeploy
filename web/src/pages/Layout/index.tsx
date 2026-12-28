@@ -1,21 +1,31 @@
 import { localeList, localeText } from '@/constants';
 import { intl } from '@/utils/intl';
 import { requestPipeline } from '@/utils/useRequest';
+import { getWizardRoute } from '@/utils/wizardRoute';
 import {
+  DeploymentUnitOutlined,
   GlobalOutlined,
   HomeOutlined,
   ProfileOutlined,
   ReadOutlined,
+  UpCircleOutlined,
 } from '@ant-design/icons';
-import { ConfigProvider, Dropdown, Modal, notification, Space } from 'antd';
+import { ConfigProvider, Dropdown, Modal, notification, Tooltip } from 'antd';
 import type { Locale } from 'antd/es/locale-provider';
 import enUS from 'antd/es/locale/en_US';
 import zhCN from 'antd/es/locale/zh_CN';
 import { useEffect, useState } from 'react';
-import { getLocale, history, Outlet, setLocale, useModel } from '@umijs/max';
+import {
+  getLocale,
+  history,
+  Link,
+  Outlet,
+  setLocale,
+  useLocation,
+  useModel,
+} from '@umijs/max';
 import styles from '../Obdeploy/index.less';
 import theme from '../theme';
-import { getTailPath } from '@/utils/helper';
 
 let requestHandler;
 export { requestHandler };
@@ -98,8 +108,17 @@ export default function Layout() {
     setLastError(newLastError);
   }, [errorVisible, errorsList, lastError]);
 
-  const taiPath = getTailPath();
-  const isUpgrade = taiPath.includes('update');
+  const location = useLocation();
+  const { isWelcome, isUpgrade } = getWizardRoute(location);
+  const switchTitle = isUpgrade
+    ? intl.formatMessage({
+        id: 'OBD.src.pages.OpenDeploymentWizard',
+        defaultMessage: '打开部署向导',
+      })
+    : intl.formatMessage({
+        id: 'OBD.src.pages.OpenUpgradeWizard',
+        defaultMessage: '打开组件升级向导',
+      });
 
   return (
     <ConfigProvider theme={theme} locale={localeConfig}>
@@ -110,14 +129,17 @@ export default function Layout() {
         <header className={styles.pageHeader}>
           <img src="/assets/oceanbase.svg" className={styles.logo} alt="logo" />
           <span className={styles.logoText}>
-            {
-              isUpgrade ? '升级向导' : intl.formatMessage({
-                id: 'OBD.src.pages.DeploymentWizard',
-                defaultMessage: '部署向导',
-              })
-            }
+            {isUpgrade
+              ? intl.formatMessage({
+                  id: 'OBD.src.pages.UpgradeWizard',
+                  defaultMessage: '升级向导',
+                })
+              : intl.formatMessage({
+                  id: 'OBD.src.pages.DeploymentWizard',
+                  defaultMessage: '部署向导',
+                })}
           </span>
-          <Space className={styles.actionContent} size={25}>
+          <nav className={styles.actionContent}>
             <Dropdown menu={{ items: getLocaleItems() }}>
               <a
                 className={styles.action}
@@ -147,10 +169,12 @@ export default function Layout() {
               data-aspm-expo
             >
               <HomeOutlined className={styles.actionIcon} />
-              {intl.formatMessage({
-                id: 'OBD.src.pages.VisitTheOfficialWebsite',
-                defaultMessage: '官网',
-              })}
+              <span className={styles.actionLabel}>
+                {intl.formatMessage({
+                  id: 'OBD.src.pages.VisitTheOfficialWebsite',
+                  defaultMessage: '官网',
+                })}
+              </span>
             </a>
             <a
               className={styles.action}
@@ -165,10 +189,12 @@ export default function Layout() {
               data-aspm-expo
             >
               <ProfileOutlined className={styles.actionIcon} />
-              {intl.formatMessage({
-                id: 'OBD.src.pages.VisitTheForum',
-                defaultMessage: '论坛',
-              })}
+              <span className={styles.actionLabel}>
+                {intl.formatMessage({
+                  id: 'OBD.src.pages.VisitTheForum',
+                  defaultMessage: '论坛',
+                })}
+              </span>
             </a>
             <a
               className={styles.action}
@@ -183,12 +209,46 @@ export default function Layout() {
               data-aspm-expo
             >
               <ReadOutlined className={styles.actionIcon} />
-              {intl.formatMessage({
-                id: 'OBD.src.pages.HelpCenter',
-                defaultMessage: '帮助',
-              })}
+              <span className={styles.actionLabel}>
+                {intl.formatMessage({
+                  id: 'OBD.src.pages.HelpCenter',
+                  defaultMessage: '帮助',
+                })}
+              </span>
             </a>
-          </Space>
+            {isWelcome && (
+              <Tooltip
+                key={location.pathname}
+                title={switchTitle}
+                trigger={['hover', 'focus']}
+                placement="bottomRight"
+              >
+                <Link
+                  className={styles.wizardSwitch}
+                  to={isUpgrade ? '/' : '/updateWelcome'}
+                  aria-label={switchTitle}
+                >
+                  {isUpgrade ? (
+                    <>
+                      <DeploymentUnitOutlined aria-hidden="true" />
+                      {intl.formatMessage({
+                        id: 'OBD.src.pages.Deploy',
+                        defaultMessage: '部署',
+                      })}
+                    </>
+                  ) : (
+                    <>
+                      <UpCircleOutlined aria-hidden="true" />
+                      {intl.formatMessage({
+                        id: 'OBD.pages.Guide.Upgrade',
+                        defaultMessage: '升级',
+                      })}
+                    </>
+                  )}
+                </Link>
+              </Tooltip>
+            )}
+          </nav>
         </header>
         <Outlet />
       </div>

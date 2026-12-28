@@ -14,6 +14,8 @@
   right: 0;
   left: 0;
   z-index: 99;
+  display: flex;
+  align-items: center;
   height: 48px;
   padding: 0 20px;
   overflow: hidden;
@@ -24,20 +26,83 @@
     position: relative;
     top: -2px;
     width: 125px;
+    min-width: 0;
     vertical-align: middle;
   }
   .logoText {
     margin-left: 8px;
     font-size: 14px;
+    white-space: nowrap;
   }
   .actionContent {
-    float: right;
+    display: flex;
+    flex-shrink: 0;
+    align-items: center;
+    gap: 25px;
+    margin-left: auto;
   }
   .action {
     color: #5c6b8a;
   }
   .actionIcon {
     margin-right: 10px;
+  }
+  .wizardSwitch {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    height: 32px;
+    color: #0060e6;
+    font-weight: 500;
+    border-radius: 3px;
+
+    &::before {
+      width: 1px;
+      height: 16px;
+      margin-right: 12px;
+      background: #ccd5e4;
+      content: '';
+    }
+
+    :global(.anticon) {
+      font-size: 16px;
+    }
+
+    &:hover {
+      color: #0044b8;
+    }
+
+    &:focus-visible {
+      outline: 2px solid #0060e6;
+      outline-offset: 2px;
+    }
+  }
+
+  @media (max-width: 980px) {
+    .actionContent {
+      gap: 14px;
+    }
+    .actionLabel {
+      position: absolute;
+      width: 1px;
+      height: 1px;
+      overflow: hidden;
+      clip-path: inset(50%);
+    }
+    .actionIcon {
+      margin-right: 4px;
+    }
+  }
+
+  @media (max-width: 660px) {
+    padding: 0 10px;
+    gap: 8px;
+    .logoText {
+      display: none;
+    }
+    .actionContent {
+      gap: 8px;
+    }
   }
 }
 

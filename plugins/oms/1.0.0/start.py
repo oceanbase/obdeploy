@@ -22,7 +22,7 @@ import hashlib
 import requests
 
 from const import TELEMETRY_URL, TELEMETRY_SIG
-from tool import docker_run_sudo_prefix, timeout
+from tool import docker_container_info, docker_run_sudo_prefix, timeout
 
 
 def get_ips_hash(ips, algorithm='sha256'):
@@ -45,6 +45,7 @@ def start(plugin_context, upgrade=False, web_start=False, *args, **kwargs):
     global_config = cluster_config.get_global_conf()
     container_name = plugin_context.get_variable('upgrade_container_name') if upgrade else global_config.get('container_name')
     regions_server_map = plugin_context.get_variable('regions_server_map')
+    containers = {} if upgrade else plugin_context.get_variable('oms_containers', default={})
     telemetry_post_data = {}
     ips = ''
     for region, servers in regions_server_map.items():
@@ -52,14 +53,19 @@ def start(plugin_context, upgrade=False, web_start=False, *args, **kwargs):
             ips += server.ip
             client = clients[server]
             prefix = docker_run_sudo_prefix(client)
-            ret = client.execute_command('%sdocker ps -a --filter "name=%s" --format "{{json .}}"' % (prefix ,container_name)).stdout.strip()
-            if ret:
-                if json.loads(ret).get('State') == 'running':
-                    stdio.verbose('%s is runnning, skip' % server)
+            container = docker_container_info(client, prefix, container_name, containers.get(server))
+            if container is None:
+                stdio.stop_loading('fail')
+                stdio.error('%s: cannot verify OMS container %s' % (server, container_name))
+                return plugin_context.return_false()
+            if container:
+                if container.get('State') == 'running':
+                    stdio.verbose('%s is running, skip' % server)
                     continue
-                elif json.loads(ret).get('State') == 'exited':
+                elif container.get('State') == 'exited':
                     stdio.verbose('%s is exited, start %s' % (server, container_name))
-                    if not client.execute_command('%sdocker start %s' % (prefix, container_name)):
+                    if not client.execute_command('%sdocker start %s' % (prefix, container['ID'])):
+                        stdio.stop_loading('fail')
                         stdio.error('start %s failed' % container_name)
                         return plugin_context.return_false()
             else:

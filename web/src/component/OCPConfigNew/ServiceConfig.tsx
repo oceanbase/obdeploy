@@ -22,6 +22,8 @@ import { MsgInfoType } from './index';
 
 interface ServiceConfigProps {
   form: FormInstance<any>;
+  siteUrlEdited: boolean;
+  onSiteUrlEdit: () => void;
   adminMsgInfo: MsgInfoType;
   setAdminMsgInfo: React.Dispatch<
     React.SetStateAction<MsgInfoType | undefined>
@@ -37,6 +39,8 @@ const locale = getLocale();
 
 export default function ServiceConfig({
   form,
+  siteUrlEdited,
+  onSiteUrlEdit,
   adminMsgInfo,
   setAdminMsgInfo,
 }: ServiceConfigProps) {
@@ -65,67 +69,26 @@ export default function ServiceConfig({
     ocpserver.admin_password || '',
   );
 
-  const ip =
-    form.getFieldValue(['ocpserver', 'servers']) || ocpserver.servers || [];
-  const defaultSiteUrl = ocpserver.ocp_site_url
-    ? ocpserver.ocp_site_url
-    : isSingleOcpNode === true && ip.length
-    ? `http://${ip[0]}:8080`
-    : '';
-  const [siteUrl, setSiteUrl] = useState<string>(defaultSiteUrl);
+  const servers = Form.useWatch(['ocpserver', 'servers'], form);
+  const firstServer = (servers ?? ocpserver.servers)?.[0];
+  const port = Form.useWatch(['ocpserver', 'port'], form);
+
   const setPassword = (password: string) => {
     form.setFieldValue(['ocpserver', 'admin_password'], password);
     form.validateFields([['ocpserver', 'admin_password']]);
     setAdminPassword(password);
   };
-  const handleCheckSystemUser = () => {
-    let site = form.getFieldValue(['ocpserver', 'ocp_site_url']) || siteUrl;
-    if (siteReg.test(site)) {
-      setCheckStatus('success');
-    } else {
-      setCheckStatus('fail');
-    }
-  };
-
-  const siteUrlChange = (e: any) => {
-    let { value } = e.target;
-    setCheckStatus('unchecked');
-    setSiteUrl(value);
-    form.setFieldValue(['ocpserver', 'ocp_site_url'], value);
+  const checkSiteUrl = () => {
+    const site = form.getFieldValue(['ocpserver', 'ocp_site_url']);
+    setCheckStatus(site && siteReg.test(site) ? 'success' : 'fail');
   };
 
   useEffect(() => {
-    // 只有在没有保存的 ocp_site_url 值时才设置默认值
-    // 避免覆盖用户已经保存的值
-    if (ip.length && !ocpserver.ocp_site_url) {
-      let url = `http://${ip[0]}:8080`;
-      setSiteUrl(url);
-      form.setFieldValue(['ocpserver', 'ocp_site_url'], url);
-      setOcpConfigData({
-        ...ocpConfigData,
-        components: {
-          ...ocpConfigData.components,
-          ocpserver: {
-            ...ocpConfigData.components.ocpserver,
-            ocp_site_url: url,
-          },
-        },
-      });
-    } else if (defaultSiteUrl !== '') {
-      setSiteUrl(defaultSiteUrl);
-      form.setFieldValue(['ocpserver', 'ocp_site_url'], defaultSiteUrl);
-      setOcpConfigData({
-        ...ocpConfigData,
-        components: {
-          ...ocpConfigData.components,
-          ocpserver: {
-            ...ocpConfigData.components.ocpserver,
-            ocp_site_url: defaultSiteUrl,
-          },
-        },
-      });
-    }
-  }, [defaultSiteUrl, siteUrl]);
+    if (siteUrlEdited) return;
+    const url = firstServer && port ? `http://${firstServer}:${port}` : '';
+    form.setFieldValue(['ocpserver', 'ocp_site_url'], url);
+    setCheckStatus('unchecked');
+  }, [form, firstServer, port, siteUrlEdited]);
 
   useEffect(() => {
     const paths = getOcpUserPaths(effectiveUser);
@@ -264,7 +227,6 @@ export default function ServiceConfig({
       </ProForm.Item>
       <ProForm.Item
         style={{ width: 343, marginRight: '72px' }}
-        name={['ocpserver', 'ocp_site_url']}
         label={
           <>
             ocp.site.url
@@ -283,14 +245,15 @@ export default function ServiceConfig({
         <div>
           <div style={{ display: 'flex' }}>
             <div>
-              <Input
-                value={siteUrl}
-                onChange={siteUrlChange}
-                onBlur={() => {
-                  form.validateFields([['ocpserver', 'ocp_site_url']]);
-                }}
-                style={{ width: 412 }}
-              />
+              <ProForm.Item noStyle name={['ocpserver', 'ocp_site_url']}>
+                <Input
+                  onChange={() => {
+                    onSiteUrlEdit();
+                    setCheckStatus('unchecked');
+                  }}
+                  style={{ width: 412 }}
+                />
+              </ProForm.Item>
 
               {checkStatus === 'success' && (
                 <div style={{ color: 'rgba(77,204,162,1)', marginTop: 4 }}>
@@ -316,10 +279,7 @@ export default function ServiceConfig({
                 </div>
               )}
             </div>
-            <Button
-              style={{ marginLeft: 12 }}
-              onClick={() => handleCheckSystemUser()}
-            >
+            <Button style={{ marginLeft: 12 }} onClick={checkSiteUrl}>
               {intl.formatMessage({
                 id: 'OBD.component.OCPConfigNew.ServiceConfig.Verification',
                 defaultMessage: '校 验',

@@ -52,6 +52,8 @@ export default () => {
   const [connectId, setConnectId] = useState<number>();
   const [isReinstall, setIsReinstall] = useState<boolean>(false);
   const [isSingleOcpNode, setIsSingleOcpNode] = useState<boolean>(); //undefined表示没有输入
+  // 跨步骤保留手动编辑状态，包括主动清空或改回默认地址。
+  const [siteUrlEdited, setSiteUrlEdited] = useState<boolean>();
   const [username, setUsername] = useState<string>('');
   const [logData, setLogData] = useState<API.InstallLog>({});
   const [isShowMoreConfig, setIsShowMoreConfig] = useState<boolean>(false);
@@ -84,6 +86,8 @@ export default () => {
     setIsReinstall,
     isSingleOcpNode,
     setIsSingleOcpNode,
+    siteUrlEdited,
+    setSiteUrlEdited,
     username,
     setUsername,
     logData,

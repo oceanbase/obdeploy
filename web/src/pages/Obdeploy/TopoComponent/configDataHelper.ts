@@ -8,6 +8,7 @@ export interface ConfigTopoNode {
   label: string;
   type: 'dns' | 'vip' | 'obproxy' | 'cluster' | 'zone';
   children?: ConfigTopoNode[];
+  tooltipInfo?: Record<string, string>;
   // DNS 节点
   domain?: string;
   // VIP 节点
