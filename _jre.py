@@ -48,7 +48,7 @@ def compatible(version, requirement):
     preferred = str(requirement.version or requirement.min_version)
     if preferred.startswith('1.8.'):
         return version.startswith('1.8.0_') and Version(version) >= Version('1.8.0_161')
-    return preferred.startswith('17.') and version.startswith('17.')
+    return preferred.split('.')[0] == '17' and version.startswith('17.')
 
 
 def version_key(version):
