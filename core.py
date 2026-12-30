@@ -54,6 +54,11 @@ from const import COMP_OCEANBASE_DIAGNOSTIC_TOOL, COMP_OBCLIENT, PKG_RPM_FILE, T
 from ssh import LocalClient
 
 
+def _in_version_range(version, min_version=None, max_version=None):
+    return ((not min_version or Version(version) >= Version(min_version)) and
+            (not max_version or Version(version) < Version(max_version)))
+
+
 def _seekdb_automatic_memory_budget(total_memory):
     """Mirror SeekDB 1.4's effective budget for memory_budget=0M."""
     minimum = 1 << 30
@@ -634,8 +639,7 @@ class ObdHome(object):
                       usable=[], release_first=False, print_match=True):
         matchs = {}
         usable_matchs = []
-        for pkg in self.mirror_manager.get_pkgs_info(component_name, version=version, min_version=min_version,
-                                                     max_version=max_version, release=release):
+        for pkg in self.mirror_manager.get_pkgs_info(component_name, version=version, release=release):
             if pkg.md5 in disable:
                 self._call_stdio('verbose', 'Disable %s' % pkg.md5)
             else:
@@ -647,6 +651,10 @@ class ObdHome(object):
                 self._call_stdio('verbose', 'Disable %s' % repo.md5)
             else:
                 matchs[repo.md5] = repo
+        # Apply the same [min, max) bounds to mirror and installed packages.
+        if min_version or max_version:
+            matchs = {key: pkg for key, pkg in matchs.items()
+                      if _in_version_range(pkg.version, min_version, max_version)}
         if matchs:
             print_match and self._call_stdio(
                 'print_list',
@@ -666,7 +674,8 @@ class ObdHome(object):
 
         return usable_matchs
 
-    def search_components_from_mirrors(self, deploy_config, fuzzy_match=False, only_info=True, update_if_need=None, components=None):
+    def search_components_from_mirrors(self, deploy_config, fuzzy_match=False, only_info=True, update_if_need=None, components=None,
+                                       version_ranges=None):
         pkgs = []
         errors = []
         repositories = []
@@ -681,13 +690,18 @@ class ObdHome(object):
 
             # First, check if the component exists in the repository. If exists, check if the version is available. If so, use the repository directly.
             self._call_stdio('verbose', 'Get %s repository' % component)
-            repository = self.repository_manager.get_repository(name=component, version=config.version, tag=config.tag, release=config.release, package_hash=config.package_hash)
+            bounds = (version_ranges or {}).get(component, {})
+            if bounds:
+                repository = max((repo for repo in self.repository_manager.get_repositories(component)
+                                  if _in_version_range(repo.version, **bounds)), default=None)
+            else:
+                repository = self.repository_manager.get_repository(name=component, version=config.version, tag=config.tag, release=config.release, package_hash=config.package_hash)
             if repository and not repository.hash:
                 repository = None
             if not config.tag:
                 self._call_stdio('verbose', 'Search %s package from mirror' % component)
                 pkg = self.mirror_manager.get_best_pkg(
-                    name=component, version=config.version, md5=config.package_hash, release=config.release, fuzzy=fuzzy_match, only_info=only_info)
+                    name=component, version=config.version, md5=config.package_hash, release=config.release, fuzzy=fuzzy_match, only_info=only_info, **bounds)
             else:
                 pkg = None
             if repository or pkg:
@@ -700,7 +714,7 @@ class ObdHome(object):
                             not self._call_stdio('confirm', 'Found a higher version\n%s\nDo you want to use it?' % pkg)
                         ) or update_if_need is False
                     ):
-                        if pkg and repository.release == pkg.release:
+                        if pkg and repository.release == pkg.release and (not bounds or repository.version == pkg.version):
                             pkgs.append(pkg)
                             self._call_stdio('verbose', '%s as same as %s, Use package %s' % (pkg, repository, pkg))
                         else:
@@ -722,6 +736,9 @@ class ObdHome(object):
                     pkg_name = [component]
                     if config.version:
                         pkg_name.append("version: %s" % config.version)
+                    for key, value in bounds.items():
+                        if value:
+                            pkg_name.append("%s: %s" % (key, value))
                     if config.release:
                         pkg_name.append("release: %s" % config.release)
                     if config.package_hash:
@@ -1547,6 +1564,7 @@ class ObdHome(object):
         while temp_libs:
             data = {}
             temp_map = {}
+            version_ranges = {}
             libs = temp_libs
             temp_libs = []
             for lib in libs:
@@ -1557,23 +1575,24 @@ class ObdHome(object):
                         # To avoid remove one when require different version of same lib
                         temp_libs.append(lib)
                         continue
-                    data[lib_name] = {
-                        'version': requirement.version,
-                        'min_version': requirement.min_version,
-                        'max_version': requirement.max_version,
-                    }
+                    data[lib_name] = {'version': requirement.version}
+                    # DeployConfig keeps exact versions only. Pass dependency bounds separately.
+                    if requirement.min_version or requirement.max_version:
+                        version_ranges[lib_name] = dict(min_version=requirement.min_version,
+                                                        max_version=requirement.max_version)
                     temp_map[lib_name] = repository
-            all_data.append((data, temp_map))
+            all_data.append((data, temp_map, version_ranges))
         try:
             repositories_lib_map = {}
-            for data, temp_map in all_data:
+            for data, temp_map, version_ranges in all_data:
                 with tempfile.NamedTemporaryFile(suffix=".yaml", mode='w') as tf:
                     yaml_loader = YamlLoader(self.stdio)
                     yaml_loader.dump(data, tf)
                     deploy_config = DeployConfig(tf.name, yaml_loader=yaml_loader, config_parser_manager=self.deploy_manager.config_parser_manager, stdio=self.stdio)
                     # Look for the best suitable mirrors for the components
                     self._call_stdio('verbose', 'Search best suitable repository libs')
-                    pkgs, lib_repositories, errors = self.search_components_from_mirrors(deploy_config, only_info=False)
+                    pkgs, lib_repositories, errors = self.search_components_from_mirrors(
+                        deploy_config, only_info=False, version_ranges=version_ranges)
                     if errors:
                         self._call_stdio('error', '\n'.join(errors))
                         return False
